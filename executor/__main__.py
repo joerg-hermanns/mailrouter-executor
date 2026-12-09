@@ -1,6 +1,7 @@
 """Command line.
 
-  python -m executor init [--name HOST …]          create config.yaml, access.txt and the TLS certificate
+  python -m executor init [--name HOST …] [--port N]   create config.yaml, access.txt and the TLS certificate
+  python -m executor set-port N                     change the HTTPS port (config.yaml + firewall rule)
   python -m executor add-client NAME [--commands a,b]   authorise a MailRouter instance (prints its config block)
   python -m executor check                          validate the configuration
   python -m executor fingerprint                    SHA-256 fingerprint of the TLS certificate
@@ -32,7 +33,7 @@ CONFIG_TEMPLATE = """\
 #   python -m executor service stop / start   (or: Restart-Service MailRouterExecutor)
 
 listen: "::"                 # all addresses, IPv4 and IPv6 ("0.0.0.0" = IPv4 only)
-port: 443                    # HTTPS
+port: 443                    # HTTPS port – change with: python -m executor set-port 8443
 tls:
   cert: tls/executor.crt     # created by "init"; MailRouter pins its fingerprint
   key: tls/executor.key
@@ -119,7 +120,7 @@ def restrict_acl(path: Path, extra_account: str | None = None) -> None:
         print(f"  ! could not restrict access to {path}: {r.stdout.strip()} {r.stderr.strip()}")
 
 
-def cmd_init(data: Path, names: list[str], force: bool) -> int:
+def cmd_init(data: Path, names: list[str], force: bool, port: int | None = None) -> int:
     data.mkdir(parents=True, exist_ok=True)
     cfg_path = data / "config.yaml"
     if cfg_path.exists() and not force:
@@ -127,6 +128,9 @@ def cmd_init(data: Path, names: list[str], force: bool) -> int:
     else:
         cfg_path.write_text(CONFIG_TEMPLATE, encoding="utf-8")
         print(f"created {cfg_path}")
+    if port is not None:
+        config_mod.set_port(data, port)
+        print(f"port: {port}")
     script = data / "scripts" / "save-mail.ps1"
     if not script.exists():
         script.parent.mkdir(parents=True, exist_ok=True)
@@ -167,6 +171,23 @@ def cmd_add_client(data: Path, name: str, commands: str) -> int:
     print("Put this into the config.yaml of that MailRouter instance (keep the secret private,")
     print("better: secret: ${EXECUTOR_SECRET} and the value in .env):\n")
     print(mailrouter_block(cfg, name, secret))
+    return 0
+
+
+def cmd_set_port(data: Path, port: int) -> int:
+    old = config_mod.load(data).port
+    config_mod.set_port(data, port)
+    print(f"port changed in {data / 'config.yaml'}: {old} -> {port}")
+    if os.name == "nt":
+        from . import service
+        service.update_firewall_port(port)
+        state = service.state()
+        if state == "running":
+            print("restart the service to listen on the new port:  python -m executor service restart")
+        elif state is None:
+            print("(service not installed)")
+    print(f"In MailRouter's config.yaml change the url of this executor to:  https://{socket.getfqdn()}"
+          + ("" if port == 443 else f":{port}"))
     return 0
 
 
@@ -230,6 +251,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("init")
     p.add_argument("--name", action="append", default=[], help="DNS name / IP for the certificate (repeatable)")
     p.add_argument("--force", action="store_true", help="overwrite config.yaml and the certificate")
+    p.add_argument("--port", type=int, help="HTTPS port to listen on (default 443)")
+    p = sub.add_parser("set-port", help="change the HTTPS port (config.yaml and firewall rule)")
+    p.add_argument("port", type=int)
     p = sub.add_parser("add-client")
     p.add_argument("name")
     p.add_argument("--commands", default="*", help="comma separated command names (default: all)")
@@ -255,7 +279,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.cmd == "init":
-            return cmd_init(data, args.name, args.force)
+            return cmd_init(data, args.name, args.force, args.port)
+        if args.cmd == "set-port":
+            return cmd_set_port(data, args.port)
         if args.cmd == "add-client":
             return cmd_add_client(data, args.name, args.commands)
         if args.cmd == "check":

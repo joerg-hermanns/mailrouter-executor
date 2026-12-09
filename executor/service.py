@@ -98,6 +98,37 @@ def _firewall(add: bool, port: int) -> None:
         print(f"firewall: port {port}/TCP opened" if r.returncode == 0 else f"firewall: {r.stdout.strip()}")
 
 
+def _firewall_rule_exists() -> bool:
+    r = subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", f"name={FIREWALL_RULE}"],
+                       capture_output=True)
+    return r.returncode == 0
+
+
+def update_firewall_port(port: int) -> None:
+    """After a port change: move the firewall rule created by 'service install --firewall' (if there is one)."""
+    if not _firewall_rule_exists():
+        return
+    r = subprocess.run(["netsh", "advfirewall", "firewall", "set", "rule", f"name={FIREWALL_RULE}", "new",
+                        f"localport={port}"], capture_output=True, text=True)
+    if r.returncode == 0:
+        print(f"firewall: rule '{FIREWALL_RULE}' now opens port {port}/TCP")
+    else:
+        print(f"firewall: rule not changed ({r.stdout.strip() or r.stderr.strip()}) – run as administrator")
+
+
+def state() -> str | None:
+    """"running", "stopped", … or None if the service is not installed."""
+    try:
+        import pywintypes
+        import win32serviceutil
+        code = win32serviceutil.QueryServiceStatus(SERVICE_NAME)[1]
+    except ImportError:
+        return None
+    except pywintypes.error:
+        return None
+    return {1: "stopped", 2: "starting", 3: "stopping", 4: "running"}.get(code, f"state {code}")
+
+
 def manage(action: str, data: Path, user: str | None, password: str | None, firewall: bool) -> int:
     _require_windows()
     import pywintypes

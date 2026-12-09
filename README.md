@@ -44,17 +44,30 @@ Requirements: Python 3.10+ installed **for all users** (python.org installer →
 In a PowerShell **as administrator**, in this folder:
 
 ```powershell
-.\install.ps1 -Names executor1.example.com
+.\install.ps1 -Names executor1.example.com              # HTTPS on port 443
+.\install.ps1 -Names executor1.example.com -Port 8443    # or any other port
 ```
 
 This creates `.venv`, installs the packages, creates `C:\ProgramData\MailRouterExecutor` (`config.yaml`,
 `access.txt`, TLS certificate, example script), installs the service **MailRouterExecutor** (automatic start,
-restart after a crash), opens TCP 443 in the Windows firewall and starts the service.
-Options: `-DataDir`, `-User "NT SERVICE\MailRouterExecutor"` (virtual account instead of LocalSystem – give it the
-rights your commands need), `-NoFirewall`, `-NoStart`.
+restart after a crash), opens the port in the Windows firewall and starts the service.
+Options: `-Port` (default 443), `-DataDir`, `-User "NT SERVICE\MailRouterExecutor"` (virtual account instead of
+LocalSystem – give it the rights your commands need), `-NoFirewall`, `-NoStart`.
 
-> **Port 443 already in use** (IIS, another web server)? Set `port:` in `config.yaml` to e.g. 8443 and use
-> `https://host:8443` in MailRouter.
+### Port
+
+The executor listens on the `port:` in `config.yaml` (default **443**). Use another one when 443 is taken (IIS,
+another web server) or not wanted. To change it later, as administrator:
+
+```powershell
+.\.venv\Scripts\python.exe -m executor set-port 8443
+.\.venv\Scripts\python.exe -m executor service restart
+```
+
+`set-port` changes `config.yaml` (comments are kept) and moves the firewall rule created by the installer to the
+new port. Then change the `url` of this executor in every MailRouter that uses it: `https://host:8443`
+(without `:port` means 443). `listen:` selects the address (`"::"` = all, IPv4 and IPv6; e.g. `"10.0.0.5"` for one
+network card only).
 
 ### Authorise a MailRouter instance
 
@@ -77,6 +90,71 @@ executors:
 
 Then add the MailRouter server's address to `access.txt`. One executor can serve several MailRouter instances
 (one client each), and one MailRouter can use several executors (one `executors:` entry each).
+
+### Adding an executor to MailRouter – step by step
+
+Example: a new executor on `fileserver.example.com`, MailRouter runs in Docker on `mailrouter.example.com`
+(public address of its outgoing connections: `203.0.113.10`).
+
+**On the Windows machine (PowerShell as administrator, in the project folder):**
+
+1. Install (once): `.\install.ps1 -Names fileserver.example.com` (add `-Port 8443` for another port).
+2. Define the command(s) MailRouter may start in `C:\ProgramData\MailRouterExecutor\config.yaml` under
+   `commands:` (see below), e.g. `ticket-import`. Check with `.\.venv\Scripts\python.exe -m executor check`.
+3. Authorise the MailRouter instance:
+   `.\.venv\Scripts\python.exe -m executor add-client mailrouter-prod --commands ticket-import`
+   and copy the printed block (url, client_id, secret, fingerprint).
+4. Allow MailRouter's address in `C:\ProgramData\MailRouterExecutor\access.txt` – one line `203.0.113.10` or
+   `mailrouter.example.com` (applies within seconds).
+5. `.\.venv\Scripts\python.exe -m executor service restart` (new clients and commands are read at start).
+
+**In MailRouter (web UI, as administrator) – from version 3.7:**
+
+6. **App-Settings → Executors → + New executor**. Paste the block from step 3 into *Fill in from add-client* –
+   name, URL, client id, secret and fingerprint are filled in. The name (e.g. `fileserver`) is what rules choose
+   later; with another port the URL is `https://fileserver.example.com:8443`.
+7. **Test connection** – checks the network path, TLS and fingerprint, `access.txt`, client id / secret and the
+   clocks, and lists the commands this MailRouter may run. Save. Applies at once, no restart.
+   A second executor is simply another *+ New executor*.
+8. Make sure MailRouter can reach the machine: `https://fileserver.example.com` (port 443 or yours) must be
+   routable from the Docker host – firewalls between the networks included.
+
+<details><summary>Alternative: in MailRouter's <code>config.yaml</code> instead of the web UI</summary>
+
+Secret into `.env` (`EXECUTOR_FILESERVER_SECRET=<secret from step 3>`), the block into `data/config.yaml` with the
+secret as a reference, then `docker compose up -d` (needed for the new `.env` value; changes to `config.yaml`
+alone apply at the next run):
+
+```yaml
+executors:
+  fileserver:
+    url: https://fileserver.example.com      # with another port: https://fileserver.example.com:8443
+    client_id: mailrouter-prod
+    secret: ${EXECUTOR_FILESERVER_SECRET}
+    fingerprint: "12:73:78:54:…:0E:78"
+```
+
+Entries from `config.yaml` are shown read-only on the Executors page.
+</details>
+
+**Use it in a rule:**
+
+9. Rule → action **executor** → *Executor* `fileserver`, *Executor command* `ticket-import`; optionally Extra JSON
+    `{"params": {"queue": "{searchregex1}"}}`. Use *Simulate* / a test mail and look at the result in the rule's
+    history; on the executor the job is in `C:\ProgramData\MailRouterExecutor\jobs\<date>\` and in `executor.log`.
+
+**When it does not work** – the error is shown with the mail (error folder) and in MailRouter's log:
+
+| Message | Cause |
+|---|---|
+| `not reachable` / connection refused or reset | port / firewall / routing, the service is not running, or MailRouter's address is missing in `access.txt` (the executor logs “refused (not in access.txt)”) |
+| `TLS check failed` | fingerprint in MailRouter wrong, or the certificate was renewed (`init --force`) |
+| `not authorised` | client_id / secret do not match, the service was not restarted after `add-client`, or the clocks differ by more than 5 minutes |
+| `answered 403` / `404` | the client may not run this command / the command does not exist on the executor |
+| `exit code N` | the command itself failed – see `stderr` in the message and the job folder |
+
+Test from any Windows machine with the project: `python -m executor test --url https://fileserver.example.com
+--client mailrouter-prod --secret … --fingerprint …` (answers with the commands this client may run).
 
 ## Commands (`config.yaml`)
 
@@ -117,6 +195,7 @@ mail data without the MIME file.
 ```powershell
 python -m executor check            # validate config.yaml, show commands, clients, fingerprint, access list
 python -m executor fingerprint
+python -m executor set-port 8443    # change the HTTPS port (config.yaml + firewall rule)
 python -m executor run              # foreground (tests), Ctrl+C stops
 python -m executor test --url https://host --client mailrouter-prod --secret … --fingerprint … [--command NAME --param k=v]
 python -m executor service install|remove|start|stop|restart|status

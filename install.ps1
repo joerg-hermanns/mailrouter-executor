@@ -6,6 +6,7 @@
   Run in an elevated PowerShell (as administrator) from the project folder:
       .\install.ps1                                   # port 443, data in C:\ProgramData\MailRouterExecutor
       .\install.ps1 -Names executor1.example.com      # DNS name(s) for the TLS certificate
+      .\install.ps1 -Port 8443                       # other HTTPS port (default 443, e.g. when IIS uses 443)
       .\install.ps1 -User "NT SERVICE\MailRouterExecutor"   # run under a virtual service account
   Steps: Python venv + packages, data folder (config.yaml, access.txt, TLS certificate, restricted permissions),
   service (automatic start, restart after a crash), firewall rule for the port.
@@ -14,6 +15,7 @@
 param(
     [string]$DataDir = "$env:ProgramData\MailRouterExecutor",
     [string[]]$Names = @(),
+    [int]$Port = 0,
     [string]$User = "",
     [switch]$NoFirewall,
     [switch]$NoStart
@@ -41,6 +43,7 @@ $venvPy = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
 $nameArgs = @(); foreach ($n in $Names) { $nameArgs += @("--name", $n) }
+if ($Port -gt 0) { $nameArgs += @("--port", $Port) }
 & $venvPy -m executor --data $DataDir init @nameArgs
 if ($LASTEXITCODE -ne 0) { throw "init failed" }
 

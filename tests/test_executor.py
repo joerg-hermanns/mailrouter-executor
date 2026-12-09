@@ -233,3 +233,26 @@ def test_mailrouter_action_talks_to_executor(server):
     target.fingerprint, target.secret = server.fp.replace(":", "").lower(), OTHER
     with pytest.raises(mod.ActionError, match="not authorised"):
         mod.call(target, "/v1/ping", {})
+
+
+def test_set_port_keeps_comments(tmp_path):
+    from executor.__main__ import CONFIG_TEMPLATE
+    (tmp_path / "config.yaml").write_text(CONFIG_TEMPLATE, encoding="utf-8")
+    assert cfgmod.load(tmp_path).port == 443
+    cfgmod.set_port(tmp_path, 8443)
+    text = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    assert cfgmod.load(tmp_path).port == 8443
+    assert "port: 8443                   # HTTPS port" in text and "# Commands that MailRouter may start" in text
+    for bad in (0, 70000):
+        with pytest.raises(cfgmod.ConfigError):
+            cfgmod.set_port(tmp_path, bad)
+    assert cfgmod.load(tmp_path).port == 8443
+
+
+def test_init_with_port(tmp_path, monkeypatch, capsys):
+    from executor import __main__ as cli
+    monkeypatch.setattr(cli, "restrict_acl", lambda *a, **k: None)
+    assert cli.main(["--data", str(tmp_path), "init", "--port", "9443", "--name", "localhost"]) == 0
+    assert cfgmod.load(tmp_path).port == 9443
+    assert cli.main(["--data", str(tmp_path), "add-client", "mr"]) == 0
+    assert ":9443" in capsys.readouterr().out                       # MailRouter block has the port in the url

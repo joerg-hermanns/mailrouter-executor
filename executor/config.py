@@ -222,3 +222,27 @@ def append_client(data_dir: Path, client_id: str, secret: str, commands: list[st
     except ConfigError:
         path.write_text(text, encoding="utf-8")
         raise
+
+
+def set_port(data_dir: Path, port: int) -> None:
+    """Changes "port:" in config.yaml as text, so the comments in the file are kept."""
+    port = int(port)
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"port {port}: must be 1 … 65535")
+    path = Path(data_dir) / "config.yaml"
+    text = path.read_text(encoding="utf-8-sig")
+
+    def repl(m: re.Match) -> str:
+        value = f"port: {port}"
+        return value + " " * max(1, 29 - len(value)) + m.group(1) if m.group(1) else value
+
+    new, n = re.subn(r"^port:[^#\n]*(#.*)?$", repl, text, count=1, flags=re.M)
+    if not n:
+        new = text.rstrip("\n") + f"\nport: {port}\n"
+    path.write_text(new, encoding="utf-8")
+    try:
+        if load(data_dir).port != port:
+            raise ConfigError("port could not be changed")
+    except ConfigError:
+        path.write_text(text, encoding="utf-8")
+        raise
