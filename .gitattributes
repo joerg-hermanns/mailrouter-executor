@@ -1,0 +1,2 @@
+# Same line endings as mailrouter-office365 (LF); PowerShell and Python handle LF fine
+* text=auto eol=lf
