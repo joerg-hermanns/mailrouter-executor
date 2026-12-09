@@ -1,7 +1,7 @@
 # MailRouter Executor
 
 A small Windows service (Windows Server and Windows 10/11 workstations) that **runs configured commands when an
-authorised [MailRouter](../mailrouter-office365) instance calls it**. MailRouter sends the mail along – the complete
+authorised [MailRouter](https://github.com/joerg-hermanns/mailrouter-office365) instance calls it**. MailRouter sends the mail along – the complete
 mail as `.eml` (MIME, with attachments) plus its data as JSON – so a script or program on the machine can process it:
 import it into a ticket or ERP system, save attachments to a file share, start a print job …
 
@@ -14,7 +14,8 @@ MailRouter (Docker)                                   Windows server / workstati
                                                        └─ runs the command:  jobs\<date>\<job>\mail.eml / mail.json
 ```
 
-> Like MailRouter this is a hobby project – use at your own risk. The executor starts programs on your machines:
+> Like MailRouter this is a hobby project – use at your own risk, no support; security vulnerabilities please report
+> privately (see [SECURITY.md](SECURITY.md)). The executor starts programs on your machines:
 > configure only commands you would also run by hand, and keep `config.yaml` private.
 
 ## Security
