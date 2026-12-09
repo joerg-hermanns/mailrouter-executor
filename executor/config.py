@@ -82,6 +82,8 @@ class Config:
     keep_jobs_days: int = 14
     log_file: Path | None = None
     log_level: str = "INFO"
+    log_max_bytes: int = 5 * 1024 * 1024   # rotate at this size (0 = never rotate)
+    log_keep: int = 5                      # old versions kept: executor.log.1 … executor.log.N
     clients: dict[str, Client] = field(default_factory=dict)
     commands: dict[str, Command] = field(default_factory=dict)
 
@@ -185,6 +187,16 @@ def load(data_dir: Path) -> Config:
         log_file=rel(log.get("file"), "executor.log") if log.get("file", "executor.log") else None,
         log_level=str(log.get("level", "INFO")).upper(),
     )
+    try:
+        size_mb = float(log.get("max_size_mb", 5))
+        cfg.log_keep = int(log.get("keep", 5))
+    except (TypeError, ValueError):
+        raise ConfigError("logging: max_size_mb and keep must be numbers") from None
+    if not 0 <= size_mb <= 10_000:
+        raise ConfigError("logging: max_size_mb must be 0 … 10000 (0 = never rotate)")
+    if not 1 <= cfg.log_keep <= 1000:
+        raise ConfigError("logging: keep must be 1 … 1000 (number of old log files)")
+    cfg.log_max_bytes = int(size_mb * 1024 * 1024)
     for cid, c in (raw.get("clients") or {}).items():
         cid = str(cid)
         if not _CLIENT.match(cid):

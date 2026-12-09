@@ -290,3 +290,35 @@ def test_powershell_gets_values_verbatim(server, subject):
     job = server.cfg.work_dir / time.strftime("%Y-%m-%d") / data["job_id"]
     got = json.loads((job / "ps.json").read_text(encoding="utf-8"))
     assert got == {"subject": subject, "queue": "sup port", "empty": "", "last": "end"}
+
+
+def test_log_rotation_settings(tmp_path):
+    import logging
+    from logging.handlers import RotatingFileHandler
+    from executor.__main__ import setup_logging
+    cfg = write_config(tmp_path, {})
+    assert (cfg.log_max_bytes, cfg.log_keep) == (5 * 1024 * 1024, 5)                 # defaults
+    raw = json.loads((tmp_path / "config.yaml").read_text(encoding="utf-8"))
+    raw["logging"] = {"file": "logs/x.log", "max_size_mb": 0.001, "keep": 2}
+    (tmp_path / "config.yaml").write_text(json.dumps(raw), encoding="utf-8")
+    cfg = cfgmod.load(tmp_path)
+    assert (cfg.log_max_bytes, cfg.log_keep) == (1048, 2)
+    root = logging.getLogger()
+    old = root.handlers[:]
+    root.handlers.clear()
+    try:
+        setup_logging(cfg, console=False)
+        for i in range(100):
+            logging.getLogger("t").warning("line %03d %s", i, "x" * 50)
+    finally:
+        for h in root.handlers:
+            h.close()
+        root.handlers[:] = old
+    files = sorted(p.name for p in (tmp_path / "logs").iterdir())
+    assert files == ["x.log", "x.log.1", "x.log.2"]                                # older ones deleted
+    assert all(p.stat().st_size <= 1048 for p in (tmp_path / "logs").iterdir())
+    for bad in ({"keep": 0}, {"max_size_mb": -1}, {"keep": "many"}):
+        raw["logging"] = {"file": None, **bad}
+        (tmp_path / "config.yaml").write_text(json.dumps(raw), encoding="utf-8")
+        with pytest.raises(cfgmod.ConfigError, match="logging"):
+            cfgmod.load(tmp_path)

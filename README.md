@@ -152,8 +152,16 @@ max_body_mb: 50              # largest accepted mail (incl. attachments)
 max_clock_skew_seconds: 300  # allowed time difference to MailRouter
 max_parallel_jobs: 4         # commands running at the same time
 keep_jobs_days: 14           # job folders older than this are deleted
-logging: {file: executor.log, level: INFO}
+logging:
+  file: executor.log
+  level: INFO                # DEBUG (very detailed), INFO (normal), WARNING, ERROR, CRITICAL (only serious errors)
+  max_size_mb: 5             # start a new file at this size (0 = never rotate)
+  keep: 5                    # old files kept (executor.log.1 … .5), older ones are deleted
 ```
+
+When `executor.log` reaches `max_size_mb`, it is renamed to `executor.log.1` (the previous `.1` becomes `.2`,
+and so on) and a new file is started; the oldest file beyond `keep` is deleted. So the log never takes more
+than about `max_size_mb × (keep + 1)`. Changes apply after `python -m executor service restart`.
 
 ### Port
 

@@ -44,7 +44,9 @@ work_dir: jobs               # one folder per job: mail.eml, mail.json, stdout/s
 keep_jobs_days: 14
 logging:
   file: executor.log
-  level: INFO
+  level: INFO                # DEBUG (very detailed), INFO (normal), WARNING, ERROR, CRITICAL (only serious errors)
+  max_size_mb: 5             # start a new file at this size (0 = never rotate)
+  keep: 5                    # old files kept (executor.log.1 … .5), older ones are deleted
 
 # Authorised MailRouter instances – add one with:  python -m executor add-client NAME
 clients: {}
@@ -92,7 +94,8 @@ def setup_logging(cfg: config_mod.Config | None, console: bool = True) -> None:
         handlers.append(logging.StreamHandler(sys.stdout))
     if cfg and cfg.log_file:
         cfg.log_file.parent.mkdir(parents=True, exist_ok=True)
-        handlers.append(RotatingFileHandler(cfg.log_file, maxBytes=5_000_000, backupCount=5, encoding="utf-8"))
+        handlers.append(RotatingFileHandler(cfg.log_file, maxBytes=cfg.log_max_bytes, backupCount=cfg.log_keep,
+                                            encoding="utf-8", delay=True))
     logging.basicConfig(level=getattr(logging, cfg.log_level if cfg else "INFO", logging.INFO),
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s", handlers=handlers, force=True)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
@@ -194,6 +197,10 @@ def cmd_set_port(data: Path, port: int) -> int:
 def cmd_check(data: Path) -> int:
     cfg = config_mod.load(data)
     print(f"config OK: {len(cfg.clients)} client(s), {len(cfg.commands)} command(s), port {cfg.port}")
+    if cfg.log_file:
+        rot = (f"new file at {cfg.log_max_bytes / 1048576:g} MB, {cfg.log_keep} old file(s) kept"
+               if cfg.log_max_bytes else "no rotation")
+        print(f"log: {cfg.log_file} ({rot})")
     for c in cfg.commands.values():
         print(f"  {c.name}: {' '.join(c.argv)}  (timeout {c.timeout}s, {'wait' if c.wait else 'background'})")
         if not Path(c.argv[0]).is_absolute() and c.argv[0].lower() != "powershell.exe":
