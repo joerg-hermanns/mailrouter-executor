@@ -186,6 +186,11 @@ commands:
 
 - `run:` is a list – program and arguments – and is started **without a shell**. Write `\\` for a backslash
   inside `"…"`. `powershell:` is a short form for a PowerShell script (`-NoProfile -ExecutionPolicy Bypass -File`).
+- With `powershell:` every argument is passed in double quotes, and each `"-Name", "{value}"` pair in `args` is
+  bound as `-Name:value`. So a value arrives verbatim even if it contains spaces, quotes, `$`, `;` or looks
+  like a parameter itself (a subject `-Force` or `--`). Declare the script's parameters as `[string]`
+  (`param([string]$Sender)`) so PowerShell does not convert values like `00123`; pass mail values by name,
+  not as positional arguments.
 - Placeholders in the arguments: `{eml}` (path of the mail file) `{json}` (path of `mail.json`) `{job_dir}`
   `{job_id}` `{client}` `{command}` `{subject}` `{sender}` `{sender_name}` `{rule}` `{mailbox}` `{received}`
   `{message_id}` `{link}` `{message}` `{param:NAME}` (values from the MailRouter rule, see below).

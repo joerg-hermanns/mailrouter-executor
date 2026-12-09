@@ -49,6 +49,7 @@ class Command:
     timeout: int = 300
     wait: bool = True                # True: answer with exit code / output; False: answer 202 immediately
     env: dict[str, str] = field(default_factory=dict)
+    ps_args_at: int | None = None    # "powershell:" command: index in argv where the script's arguments start
 
     @property
     def is_batch(self) -> bool:
@@ -112,12 +113,18 @@ def parse_command(name: str, raw: dict, where: str = "", base: Path | None = Non
     """A command from the config or an inline command sent by a client (same rules)."""
     if not isinstance(raw, dict):
         raise ConfigError(f"{where}command '{name}': must be a mapping")
+    ps_args_at = None
     if raw.get("powershell"):
         script = Path(str(raw["powershell"]))
         if base is not None and not script.is_absolute():
             script = base / script
+        args = raw.get("args") or []
+        if not isinstance(args, list):
+            raise ConfigError(f"{where}command '{name}': 'args' must be a list [\"-Name\", \"{{value}}\", …]")
         argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                "-File", str(script), *[str(a) for a in raw.get("args") or []]]
+                "-File", str(script)]
+        ps_args_at = len(argv)
+        argv += [str(a) for a in args]
     elif raw.get("run"):
         run = raw["run"]
         argv = [str(a) for a in run] if isinstance(run, list) else None
@@ -130,7 +137,7 @@ def parse_command(name: str, raw: dict, where: str = "", base: Path | None = Non
         raise ConfigError(f"{where}command '{name}': the program itself must not contain placeholders")
     cmd = Command(name=name, argv=argv, cwd=str(raw["cwd"]) if raw.get("cwd") else None,
                   timeout=int(raw.get("timeout", 300)), wait=bool(raw.get("wait", True)),
-                  env={str(k): str(v) for k, v in (raw.get("env") or {}).items()})
+                  env={str(k): str(v) for k, v in (raw.get("env") or {}).items()}, ps_args_at=ps_args_at)
     if not 1 <= cmd.timeout <= 86400:
         raise ConfigError(f"{where}command '{name}': timeout must be 1 … 86400 seconds")
     unknown = {p for p in placeholders(argv)

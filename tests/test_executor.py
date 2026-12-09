@@ -125,16 +125,24 @@ print(json.dumps({"args": sys.argv[2:], "subject_env": os.environ.get("MRX_SUBJE
 sys.exit(int(os.environ.get("MRX_PARAM_EXIT") or 0))
 """
 
+PS_SCRIPT = """param([string]$Subject, [string]$Queue, [string]$Empty, [string]$Last)
+$out = @{subject = $Subject; queue = $Queue; empty = $Empty; last = $Last} | ConvertTo-Json -Compress
+[IO.File]::WriteAllText((Join-Path (Get-Location) 'ps.json'), $out, [Text.UTF8Encoding]::new($false))
+"""
+
 
 @pytest.fixture
 def server(tmp_path):
     script = tmp_path / "job.py"
     script.write_text(SCRIPT, encoding="utf-8")
+    (tmp_path / "job.ps1").write_text(PS_SCRIPT, encoding="utf-8-sig")
     cfg = write_config(tmp_path, {
         "echo": {"run": [sys.executable, str(script), "{eml}", "{subject}", "{param:queue}"], "timeout": 30},
         "bg": {"run": [sys.executable, "-c", "pass"], "wait": False},
         "slow": {"run": [sys.executable, "-c", "import time; time.sleep(30)"], "timeout": 1},
         "secret-cmd": {"run": [sys.executable, "-c", "pass"]},
+        "ps": {"powershell": str(tmp_path / "job.ps1"), "timeout": 60,
+               "args": ["-Subject", "{subject}", "-Queue", "{param:queue}", "-Empty", "{param:none}", "-Last", "end"]},
     }, {"mr": {"secret": SECRET, "commands": ["echo", "bg", "slow"]},
         "inl": {"secret": OTHER, "commands": ["*"], "allow_inline": True}})
     srv = ExecutorServer(cfg)
@@ -233,6 +241,11 @@ def test_mailrouter_action_talks_to_executor(server):
     target.fingerprint, target.secret = server.fp.replace(":", "").lower(), OTHER
     with pytest.raises(mod.ActionError, match="not authorised"):
         mod.call(target, "/v1/ping", {})
+    target.secret = SECRET                                         # address not in access.txt: clear hint
+    server.cfg.access_file.write_text("enabled: yes\n10.99.99.99\n", encoding="utf-8")
+    server.access._reload(force=True)
+    with pytest.raises(mod.ActionError, match="access.txt"):
+        mod.call(target, "/v1/execute", {"command": "echo", "eml": "x" * 500_000})
 
 
 def test_set_port_keeps_comments(tmp_path):
@@ -256,3 +269,24 @@ def test_init_with_port(tmp_path, monkeypatch, capsys):
     assert cfgmod.load(tmp_path).port == 9443
     assert cli.main(["--data", str(tmp_path), "add-client", "mr"]) == 0
     assert ":9443" in capsys.readouterr().out                       # MailRouter block has the port in the url
+
+
+def test_quote_and_bind_powershell_args():
+    from executor.runner import bind_powershell_args, quote_arg
+    assert quote_arg("a b") == '"a b"' and quote_arg("") == '""' and quote_arg("x") == '"x"'
+    assert quote_arg('say "hi"') == r'"say \"hi\""' and quote_arg("C:\\dir\\") == r'"C:\dir\\"'
+    raw = ["-Subject", "{subject}", "-Switch", "-Empty", "{x}", "positional"]
+    assert bind_powershell_args(raw, ["-Subject", "-Force", "-Switch", "-Empty", "", "-p"]) == \
+        ["-Subject:-Force", "-Switch", "-Empty", "", "-p"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows PowerShell")
+@pytest.mark.parametrize("subject", ['Order 4711', '-Force', '--', '-Queue:x', 'say "hi" now', 'C:\\dir\\',
+                                     "it's $(whoami) %PATH% `n", "ümlaut €", "a,b;c", "00123"])
+def test_powershell_gets_values_verbatim(server, subject):
+    status, data = call(server.url, "inl", OTHER, server.fp, "/v1/execute",
+                        {"command": "ps", "params": {"queue": "sup port"}, "mail": {"subject": subject}})
+    assert status == 200 and data["exit_code"] == 0, data
+    job = server.cfg.work_dir / time.strftime("%Y-%m-%d") / data["job_id"]
+    got = json.loads((job / "ps.json").read_text(encoding="utf-8"))
+    assert got == {"subject": subject, "queue": "sup port", "empty": "", "last": "end"}

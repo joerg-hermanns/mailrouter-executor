@@ -33,6 +33,44 @@ from .config import SAFE_PLACEHOLDERS, Command, _PH
 log = logging.getLogger(__name__)
 OUTPUT_TAIL = 4000
 _PARAM_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_PS_PARAM = re.compile(r"^-[A-Za-z_][A-Za-z0-9_]*$")       # "-Subject" in the args of a powershell: command
+
+
+def quote_arg(arg: str) -> str:
+    """One argument in double quotes by the Windows command line rules (CommandLineToArgvW / PowerShell -File):
+    backslashes are doubled before a quote and at the end, the quote itself is escaped."""
+    out, backslashes = ['"'], 0
+    for ch in arg:
+        if ch == "\\":
+            backslashes += 1
+            continue
+        out.append("\\" * (backslashes * 2 + 1) + '"' if ch == '"' else "\\" * backslashes + ch)
+        backslashes = 0
+    out.append("\\" * (backslashes * 2) + '"')
+    return "".join(out)
+
+
+def bind_powershell_args(raw: list[str], filled: list[str]) -> list[str]:
+    """Arguments of a powershell: script. "-Name", "value" becomes "-Name:value": with -File PowerShell would
+    otherwise take a value that looks like a parameter ("-Force", "--", "-X:y" – e.g. a subject) for one, and
+    the following parameters would get the wrong values. An empty value stays "-Name", "" (the colon form
+    cannot express it). `raw` (from the config) decides what is a parameter name – never text from the mail."""
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        if _PS_PARAM.match(raw[i]) and i + 1 < len(raw) and not _PS_PARAM.match(raw[i + 1]):
+            value = filled[i + 1]
+            out += [raw[i], ""] if value == "" else [f"{raw[i]}:{value}"]
+            i += 2
+        else:
+            out.append(filled[i])
+            i += 1
+    return out
+
+
+def command_line(cmd: Command, argv: list[str]) -> str | list[str]:
+    """What Popen gets: for PowerShell one string with every argument in quotes, otherwise the list."""
+    return " ".join(quote_arg(a) for a in argv) if cmd.ps_args_at is not None else argv
 
 
 class JobError(Exception):
@@ -122,6 +160,9 @@ class Runner:
             return _PH.sub(sub, arg)
 
         argv = [cmd.argv[0], *[fill(a) for a in cmd.argv[1:]]]
+        if cmd.ps_args_at is not None:
+            at = cmd.ps_args_at
+            argv = argv[:at] + bind_powershell_args(cmd.argv[at:], argv[at:])
         env = dict(os.environ)
         env.update(cmd.env)
         for k, v in values.items():
@@ -138,9 +179,11 @@ class Runner:
         out, err = job_dir / "stdout.txt", job_dir / "stderr.txt"
         result: JobResult
         with self.slots, open(out, "wb") as fo, open(err, "wb") as fe:
-            log.info("Job %s: start %s %s", job_id, cmd.name, subprocess.list2cmdline(argv))
+            line = command_line(cmd, argv)
+            log.info("Job %s: start %s %s", job_id, cmd.name,
+                     line if isinstance(line, str) else subprocess.list2cmdline(line))
             try:
-                proc = subprocess.Popen(argv, cwd=cmd.cwd or str(job_dir), env=env, stdin=subprocess.DEVNULL,
+                proc = subprocess.Popen(line, cwd=cmd.cwd or str(job_dir), env=env, stdin=subprocess.DEVNULL,
                                         stdout=fo, stderr=fe,
                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except OSError as exc:
