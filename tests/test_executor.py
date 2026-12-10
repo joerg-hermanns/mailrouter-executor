@@ -267,6 +267,10 @@ def test_init_with_port(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "restrict_acl", lambda *a, **k: None)
     assert cli.main(["--data", str(tmp_path), "init", "--port", "9443", "--name", "localhost"]) == 0
     assert cfgmod.load(tmp_path).port == 9443
+    template = tmp_path / "scripts" / "mail-template.ps1"
+    assert template.read_bytes() == (cli.TEMPLATE_FILE).read_bytes()
+    template.write_text("old", encoding="utf-8")                     # an update brings the current template
+    assert cli.main(["--data", str(tmp_path), "init"]) == 0 and template.read_text(encoding="utf-8") != "old"
     assert cli.main(["--data", str(tmp_path), "add-client", "mr"]) == 0
     assert ":9443" in capsys.readouterr().out                       # MailRouter block has the port in the url
 

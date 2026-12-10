@@ -125,7 +125,7 @@ After the installation the executor is running but nobody may use it yet: no Mai
 | `C:\ProgramData\MailRouterExecutor\config.yaml` | port, clients (MailRouter instances with their secrets), commands |
 | `C:\ProgramData\MailRouterExecutor\access.txt` | addresses that may connect |
 | `C:\ProgramData\MailRouterExecutor\tls\` | certificate and private key |
-| `C:\ProgramData\MailRouterExecutor\scripts\` | your scripts (example: `save-mail.ps1`) |
+| `C:\ProgramData\MailRouterExecutor\scripts\` | your scripts (example: `save-mail.ps1`, template: `mail-template.ps1`) |
 | `C:\ProgramData\MailRouterExecutor\jobs\<date>\<job>\` | one folder per call: `mail.eml`, `mail.json`, `stdout.txt`, `stderr.txt`, `result.json` |
 | `C:\ProgramData\MailRouterExecutor\executor.log` | log (start, every call, refused connections, errors) |
 
@@ -221,6 +221,58 @@ Copy-Item $Eml "D:\Mails\$($data.job_id).eml"
 Write-Output "saved mail '$($data.mail.subject)'"     # shows up in MailRouter's result / stdout.txt
 exit 0                                                 # ≠ 0 = error in MailRouter
 ```
+
+### PowerShell template with mail functions
+
+`scripts\mail-template.ps1` is a starting point for your own scripts. It reads the mail (the `.eml`,
+including attachments) and the parameters, so you only write your logic at the end. Copy it under a new name –
+the template itself is replaced by every update (`init` / `install.ps1`).
+
+```powershell
+Copy-Item C:\ProgramData\MailRouterExecutor\scripts\mail-template.ps1 C:\ProgramData\MailRouterExecutor\scripts\invoice-import.ps1
+```
+
+```yaml
+commands:
+  invoice-import:
+    powershell: scripts/invoice-import.ps1
+    args: ["-Eml", "{eml}", "-Json", "{json}"]    # optional – all values also arrive as MRX_* variables
+    timeout: 120
+```
+
+What the script offers (each function has examples in the source):
+
+| | |
+|---|---|
+| `$Mail` | the mail: `.From` `.To` `.Cc` `.ReplyTo` (`.Name` / `.Address`), `.Subject`, `.Date`, `.TextBody`, `.HtmlBody`, `.Headers`, `.Attachments` |
+| `$MailParams`, `Get-MailParam` | the `params` of the MailRouter rule (and extra script arguments) |
+| `$Eml` `$Json` `$JobDir` `$Subject` `$Sender` `$Rule` … | all values the executor passes |
+| `Get-MailSender`, `Get-MailRecipient`, `Get-MailSubject`, `Get-MailBody [-Html]`, `Get-MailHeader` | read the mail |
+| `Get-MailAttachment` | attachments, filtered by name / type / size, without inline images, from attached mails |
+| `Save-MailAttachment` | save attachments to a folder (safe file names, rename / overwrite / skip) |
+| `Test-MailContent`, `Find-MailContent` | search subject, body, headers, addresses, attachment names – regex, `-Wildcard` or `-SimpleMatch`; `Find-…` returns what was found (e.g. an order number) |
+| `Test-MailHeader` | check a header (`X-Priority`, `Auto-Submitted`, `List-Id` …) |
+| `Get-SafeFileName`, `Write-Log` | file names from any text; output lines for `stdout.txt` / MailRouter |
+
+Example – save the PDFs of invoices into the folder given by the rule parameter `target`:
+
+```powershell
+if (Test-MailContent 'invoice|rechnung' -In Subject, AttachmentNames) {
+    $files = Get-MailAttachment '*.pdf' -ExcludeInline | Save-MailAttachment (Get-MailParam 'target' 'D:\Invoices')
+    Write-Log "saved: $(($files | ForEach-Object Name) -join ', ')"
+}
+```
+
+Try it by hand with any saved mail – no MailRouter needed:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\invoice-import.ps1 -Eml C:\Temp\test.eml -target D:\Temp\out
+```
+
+Without the `.eml` (rule with `send_eml: false`) `$Mail` holds only what `mail.json` has: sender, subject, text –
+no attachments and headers. The parser handles the usual MIME forms itself (multipart, base64,
+quoted-printable, encoded and RFC 2231 file names, charsets); Outlook's `winmail.dat` (TNEF) is passed on as an
+attachment, not unpacked.
 
 ### Clients (MailRouter instances)
 

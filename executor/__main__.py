@@ -63,12 +63,18 @@ commands:
     args: ["-Eml", "{eml}", "-Json", "{json}"]
     timeout: 60
     wait: true
+#  invoice-import:                        # your own copy of scripts/mail-template.ps1
+#    powershell: scripts/invoice-import.ps1
+#    args: ["-Eml", "{eml}", "-Json", "{json}"]
+#    timeout: 120
 #  ticket-import:
 #    run: ["C:\\\\Tools\\\\Ticket\\\\import.exe", "--file", "{eml}", "--queue", "{param:queue}"]
 #    cwd: C:\\Tools\\Ticket
 #    timeout: 120
 #    wait: false
 """
+
+TEMPLATE_FILE = Path(__file__).parent / "templates" / "mail-template.ps1"
 
 SAMPLE_SCRIPT = r"""# Example command: copies the mail into a folder. Parameters come from the executor.
 param([string]$Eml, [string]$Json)
@@ -138,6 +144,9 @@ def cmd_init(data: Path, names: list[str], force: bool, port: int | None = None)
     if not script.exists():
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text(SAMPLE_SCRIPT, encoding="utf-8")
+    template = data / "scripts" / "mail-template.ps1"          # refreshed on every init (update): copy it to use it
+    template.parent.mkdir(parents=True, exist_ok=True)
+    template.write_bytes(TEMPLATE_FILE.read_bytes())
     acc = data / "access.txt"
     if not acc.exists():
         from .access import HEADER
