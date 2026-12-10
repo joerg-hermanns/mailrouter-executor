@@ -340,6 +340,9 @@ arrive from `203.0.113.10`.
    {"params": {"queue": "{searchregex1}"}}
    ```
 
+   Named groups of the rule's *search regex* (MailRouter 3.14.0 or later) arrive without Extra JSON: `(?P<pid>…)`
+   becomes `{param:regex-pid}` (environment variable `MRX_PARAM_REGEX_PID`), e.g.
+   `run: ["powershell.exe", "-File", "C:\\Scripts\\event.ps1", "-ProcessId", "{param:regex-pid}"]`.
    `{"send_eml": false}` sends only the mail data without the `.eml` file.
 9. Send a test mail. The result (`exit 0 (job …)` or the error) is in MailRouter's processed mails / log; on the
    executor in `executor.log` and the job folder.
