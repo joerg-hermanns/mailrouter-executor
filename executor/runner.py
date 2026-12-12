@@ -21,7 +21,9 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -32,6 +34,7 @@ from .config import SAFE_PLACEHOLDERS, Command, _PH
 
 log = logging.getLogger(__name__)
 OUTPUT_TAIL = 4000
+MAILTOOL = Path(__file__).with_name("mailtool.py")
 _PARAM_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _PS_PARAM = re.compile(r"^-[A-Za-z_][A-Za-z0-9_]*$")       # "-Subject" in the args of a powershell: command
 
@@ -69,8 +72,9 @@ def bind_powershell_args(raw: list[str], filled: list[str]) -> list[str]:
 
 
 def command_line(cmd: Command, argv: list[str]) -> str | list[str]:
-    """What Popen gets: for PowerShell one string with every argument in quotes, otherwise the list."""
-    return " ".join(quote_arg(a) for a in argv) if cmd.ps_args_at is not None else argv
+    """What Popen gets: for PowerShell on Windows one string with every argument in quotes, otherwise the list
+    (Linux has no command line string – the arguments reach the program as they are)."""
+    return " ".join(quote_arg(a) for a in argv) if cmd.ps_args_at is not None and os.name == "nt" else argv
 
 
 class JobError(Exception):
@@ -101,11 +105,23 @@ def _tail(path: Path) -> str:
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
+    """The command and everything it started (Windows: taskkill /T, Linux: its own process group)."""
     if os.name == "nt":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    else:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
         proc.kill()
+
+
+def _popen_options() -> dict:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {"start_new_session": True}            # own process group: a timeout ends the children too
 
 
 class Runner:
@@ -164,6 +180,8 @@ class Runner:
             at = cmd.ps_args_at
             argv = argv[:at] + bind_powershell_args(cmd.argv[at:], argv[at:])
         env = dict(os.environ)
+        env["MRX_PYTHON"] = sys.executable                     # for the mail tool of the script templates
+        env["MRX_MAILTOOL"] = str(MAILTOOL)
         env.update(cmd.env)
         for k, v in values.items():
             if k in SAFE_PLACEHOLDERS or not cmd.is_batch:
@@ -184,8 +202,7 @@ class Runner:
                      line if isinstance(line, str) else subprocess.list2cmdline(line))
             try:
                 proc = subprocess.Popen(line, cwd=cmd.cwd or str(job_dir), env=env, stdin=subprocess.DEVNULL,
-                                        stdout=fo, stderr=fe,
-                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                        stdout=fo, stderr=fe, **_popen_options())
             except OSError as exc:
                 result = JobResult(job_id, "failed", None, "", f"could not start: {exc}",
                                    time.monotonic() - start)

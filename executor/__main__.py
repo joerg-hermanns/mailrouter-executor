@@ -8,8 +8,10 @@
   python -m executor run                            run in the foreground (Ctrl+C stops)
   python -m executor test --url … --client … --secret … --fingerprint … [--command NAME]
   python -m executor service install|remove|start|stop|status [--user ACCOUNT --password …] [--firewall]
+                                                    (Windows service or systemd unit on Linux)
 
-The data folder is %ProgramData%\\MailRouterExecutor (Windows) unless --data or MRX_DATA says otherwise.
+The data folder is %ProgramData%\\MailRouterExecutor (Windows) or /var/lib/mailrouter-executor (Linux) unless
+--data or MRX_DATA says otherwise.
 """
 from __future__ import annotations
 
@@ -28,9 +30,9 @@ from .security import cert_fingerprint, generate_certificate, new_secret
 
 log = logging.getLogger("executor")
 
-CONFIG_TEMPLATE = """\
+CONFIG_BASE = """\
 # MailRouter Executor – configuration. Changes need a restart of the service:
-#   python -m executor service stop / start   (or: Restart-Service MailRouterExecutor)
+#   {restart}
 
 listen: "::"                 # all addresses, IPv4 and IPv6 ("0.0.0.0" = IPv4 only)
 port: 443                    # HTTPS port – change with: python -m executor set-port 8443
@@ -58,6 +60,9 @@ clients: {}
 # wait: true  -> MailRouter waits for the exit code (≠ 0 = the rule fails, the mail goes to the error folder)
 # wait: false -> answer right away, the command runs in the background
 commands:
+{commands}"""
+
+COMMANDS_WINDOWS = """\
   save-mail:
     powershell: scripts/save-mail.ps1   # relative paths: relative to this folder
     args: ["-Eml", "{eml}", "-Json", "{json}"]
@@ -74,7 +79,35 @@ commands:
 #    wait: false
 """
 
+COMMANDS_LINUX = """\
+  save-mail:
+    bash: scripts/save-mail.sh          # relative paths: relative to this folder
+    timeout: 60
+    wait: true
+#  invoice-import:                        # your own copy of scripts/mail-template.sh
+#    bash: scripts/invoice-import.sh
+#    args: ["--target", "/srv/invoices"]
+#    timeout: 120
+#  ticket-import:
+#    run: ["/opt/ticket/bin/import", "--file", "{eml}", "--queue", "{param:queue}"]
+#    cwd: /opt/ticket
+#    timeout: 120
+#    wait: false
+"""
+
+
+def config_template() -> str:
+    if os.name == "nt":
+        return CONFIG_BASE.replace("{restart}", "python -m executor service restart   (or: Restart-Service "
+                                   "MailRouterExecutor)").replace("{commands}", COMMANDS_WINDOWS)
+    return CONFIG_BASE.replace("{restart}", "sudo systemctl restart mailrouter-executor").replace(
+        "{commands}", COMMANDS_LINUX)
+
+
+CONFIG_TEMPLATE = config_template()          # for this platform
+
 TEMPLATE_FILE = Path(__file__).parent / "templates" / "mail-template.ps1"
+TEMPLATE_FILE_SH = Path(__file__).parent / "templates" / "mail-template.sh"
 
 SAMPLE_SCRIPT = r"""# Example command: copies the mail into a folder. Parameters come from the executor.
 param([string]$Eml, [string]$Json)
@@ -85,13 +118,31 @@ if ($Eml) { Copy-Item $Eml (Join-Path $target "$($data.job_id).eml") }
 Write-Output "saved mail '$($data.mail.subject)' from $($data.mail.sender)"
 """
 
+SAMPLE_SCRIPT_SH = r"""#!/bin/bash
+# Example command: copies the mail into a folder. The values come from the executor as MRX_* variables.
+set -euo pipefail
+target="$(dirname "$(dirname "$(readlink -f "$0")")")/inbox"     # <data folder>/inbox
+mkdir -p "$target"
+if [[ -n "${MRX_EML:-}" ]]; then cp "$MRX_EML" "$target/$MRX_JOB_ID.eml"; fi
+echo "saved mail '${MRX_SUBJECT:-}' from ${MRX_SENDER:-}"
+"""
+
+
+def service_module():
+    """Windows service (pywin32) or systemd unit (Linux)."""
+    if os.name == "nt":
+        from . import service
+    else:
+        from . import service_linux as service
+    return service
+
 
 def default_data_dir() -> Path:
     if os.environ.get("MRX_DATA"):
         return Path(os.environ["MRX_DATA"])
     if os.name == "nt":
         return Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "MailRouterExecutor"
-    return Path("data")
+    return Path("/var/lib/mailrouter-executor")
 
 
 def setup_logging(cfg: config_mod.Config | None, console: bool = True) -> None:
@@ -109,9 +160,10 @@ def setup_logging(cfg: config_mod.Config | None, console: bool = True) -> None:
 
 def restrict_acl(path: Path, extra_account: str | None = None) -> None:
     """Data folder (contains the client secrets and the TLS key): only Administrators, SYSTEM (and the
-    service account) – Windows only."""
+    service account). Linux: owner = service account, mode 700/600."""
     if os.name != "nt":
-        os.chmod(path, 0o700)
+        from .service_linux import set_owner
+        set_owner(path, extra_account)
         return
     import subprocess
     grants = ["/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-18:(OI)(CI)F"]
@@ -135,18 +187,23 @@ def cmd_init(data: Path, names: list[str], force: bool, port: int | None = None)
     if cfg_path.exists() and not force:
         print(f"{cfg_path} exists – kept")
     else:
-        cfg_path.write_text(CONFIG_TEMPLATE, encoding="utf-8")
+        cfg_path.write_text(config_template(), encoding="utf-8")
         print(f"created {cfg_path}")
     if port is not None:
         config_mod.set_port(data, port)
         print(f"port: {port}")
-    script = data / "scripts" / "save-mail.ps1"
+    windows = os.name == "nt"
+    script = data / "scripts" / ("save-mail.ps1" if windows else "save-mail.sh")
     if not script.exists():
         script.parent.mkdir(parents=True, exist_ok=True)
-        script.write_text(SAMPLE_SCRIPT, encoding="utf-8")
-    template = data / "scripts" / "mail-template.ps1"          # refreshed on every init (update): copy it to use it
+        script.write_text(SAMPLE_SCRIPT if windows else SAMPLE_SCRIPT_SH, encoding="utf-8", newline="\n")
+    src = TEMPLATE_FILE if windows else TEMPLATE_FILE_SH
+    template = data / "scripts" / src.name                     # refreshed on every init (update): copy it to use it
     template.parent.mkdir(parents=True, exist_ok=True)
-    template.write_bytes(TEMPLATE_FILE.read_bytes())
+    template.write_bytes(src.read_bytes())
+    if not windows:
+        for f in (script, template):
+            f.chmod(0o700)
     acc = data / "access.txt"
     if not acc.exists():
         from .access import HEADER
@@ -190,14 +247,13 @@ def cmd_set_port(data: Path, port: int) -> int:
     old = config_mod.load(data).port
     config_mod.set_port(data, port)
     print(f"port changed in {data / 'config.yaml'}: {old} -> {port}")
-    if os.name == "nt":
-        from . import service
-        service.update_firewall_port(port)
-        state = service.state()
-        if state == "running":
-            print("restart the service to listen on the new port:  python -m executor service restart")
-        elif state is None:
-            print("(service not installed)")
+    service = service_module()
+    service.update_firewall_port(port, data)
+    state = service.state()
+    if state == "running":
+        print("restart the service to listen on the new port:  python -m executor service restart")
+    elif state is None:
+        print("(service not installed)")
     print(f"In MailRouter's config.yaml change the url of this executor to:  https://{socket.getfqdn()}"
           + ("" if port == 443 else f":{port}"))
     return 0
@@ -212,7 +268,7 @@ def cmd_check(data: Path) -> int:
         print(f"log: {cfg.log_file} ({rot})")
     for c in cfg.commands.values():
         print(f"  {c.name}: {' '.join(c.argv)}  (timeout {c.timeout}s, {'wait' if c.wait else 'background'})")
-        if not Path(c.argv[0]).is_absolute() and c.argv[0].lower() != "powershell.exe":
+        if not Path(c.argv[0]).is_absolute() and c.argv[0].lower() not in ("powershell.exe", "pwsh", "bash"):
             print("    ! program without full path – it is searched in PATH of the service account")
     for c in cfg.clients.values():
         print(f"  client {c.id}: commands {', '.join(c.commands)}{', inline allowed' if c.allow_inline else ''}")
@@ -286,22 +342,31 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--timeout", type=float, default=60)
     p = sub.add_parser("service")
     p.add_argument("action", choices=["install", "remove", "start", "stop", "restart", "status"])
-    p.add_argument("--user", help="service account (default: LocalSystem), e.g. 'NT SERVICE\\MailRouterExecutor'")
+    p.add_argument("--user", help="service account – Windows: default LocalSystem, e.g. 'NT SERVICE\\MailRouterExecutor'; "
+                                  "Linux: default 'mailrouter-executor'")
     p.add_argument("--password", default=None)
-    p.add_argument("--firewall", action="store_true", help="install: open the port in the Windows firewall")
+    p.add_argument("--firewall", action="store_true", help="install: open the port in the firewall "
+                                                            "(Windows firewall, ufw or firewalld)")
     sub.add_parser("service-host", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     data = (args.data or default_data_dir()).resolve()
 
     try:
-        if args.cmd == "init":
-            return cmd_init(data, args.name, args.force, args.port)
-        if args.cmd == "set-port":
-            return cmd_set_port(data, args.port)
-        if args.cmd == "add-client":
-            return cmd_add_client(data, args.name, args.commands)
-        if args.cmd == "check":
-            return cmd_check(data)
+        if args.cmd in ("init", "set-port", "add-client", "check"):
+            if args.cmd == "init":
+                rc = cmd_init(data, args.name, args.force, args.port)
+            elif args.cmd == "set-port":
+                rc = cmd_set_port(data, args.port)
+            elif args.cmd == "check":
+                rc = cmd_check(data)
+            else:
+                rc = cmd_add_client(data, args.name, args.commands)
+            # run with sudo: files written by root (also scripts an admin added) back to the service account
+            if os.name != "nt" and os.geteuid() == 0:
+                from .service_linux import set_owner, unit_user
+                if unit_user():
+                    set_owner(data)
+            return rc
         if args.cmd == "fingerprint":
             print(cert_fingerprint(config_mod.load(data).cert))
             return 0
@@ -315,8 +380,7 @@ def main(argv: list[str] | None = None) -> int:
                 stop.set()
             return 0
         if args.cmd == "service":
-            from . import service
-            return service.manage(args.action, data, args.user, args.password, args.firewall)
+            return service_module().manage(args.action, data, args.user, args.password, args.firewall)
         if args.cmd == "service-host":
             from . import service
             return service.host(data)

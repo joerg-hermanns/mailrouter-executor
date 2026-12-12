@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import socket
 import socketserver
 import ssl
@@ -68,7 +69,9 @@ class FailureTracker:
 class ExecutorServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
-    allow_reuse_address = False      # SO_EXCLUSIVEADDRUSE instead (see server_bind)
+    # Windows: SO_EXCLUSIVEADDRUSE instead (see server_bind) – SO_REUSEADDR there would allow port hijacking.
+    # Linux: SO_REUSEADDR only allows a restart while old connections are in TIME_WAIT.
+    allow_reuse_address = os.name != "nt"
     allow_reuse_port = False
 
     def __init__(self, cfg: Config, access: AccessList | None = None, runner: Runner | None = None):

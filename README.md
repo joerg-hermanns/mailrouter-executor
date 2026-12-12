@@ -1,13 +1,14 @@
 # MailRouter Executor
 
-A small Windows service (Windows Server and Windows 10/11 workstations) that **runs configured commands when an
+A small service for **Windows** (Windows Server and Windows 10/11 workstations) and **Linux** (any distribution with
+systemd) that **runs configured commands when an
 authorised [MailRouter](https://github.com/joerg-hermanns/mailrouter-office365) instance calls it**. MailRouter
 sends the mail along – the complete mail as `.eml` (MIME, with attachments) plus its data as JSON – so a script or
 program on the machine can process it: import it into a ticket or ERP system, save attachments to a file share,
 start a print job …
 
 ```
-MailRouter (Docker)                                   Windows server / workstation
+MailRouter (Docker)                                   Windows or Linux machine
   rule ──► action "executor" ──HTTPS :443──────────►  MailRouter Executor (service)
            (signed request,      cert pinned           ├─ access.txt          (who may connect at all)
             mail as .eml)                              ├─ HMAC signature      (which MailRouter instance)
@@ -19,7 +20,8 @@ MailRouter (Docker)                                   Windows server / workstati
 > privately (see [SECURITY.md](SECURITY.md)). The executor starts programs on your machines:
 > configure only commands you would also run by hand, and keep `config.yaml` private.
 
-**Contents:** [Requirements](#requirements) · [Installation](#installation) ·
+**Contents:** [Requirements](#requirements) · [Installation (Windows)](#installation-windows) ·
+[Installation (Linux)](#installation-linux) ·
 [Configuration](#configuration) · [Adding an executor to MailRouter](#adding-an-executor-to-mailrouter--step-by-step) ·
 [Changing things later](#changing-things-later) · [Updates](#updates-python-certificate-uninstall) ·
 [Troubleshooting](#troubleshooting) · [Security](#security) · [Command line](#command-line)
@@ -29,12 +31,13 @@ MailRouter (Docker)                                   Windows server / workstati
 | What | Needed |
 |---|---|
 | Windows | Windows Server 2016 or newer, or Windows 10 / 11 (64 bit) |
+| or Linux | a distribution with **systemd**, e.g. Debian 12+, Ubuntu 22.04+, RHEL / Rocky / Alma 9+, SUSE 15 – Python 3.10+ (see [Installation (Linux)](#installation-linux)) |
 | Python | **Python 3.14, 64 bit, installed for all users** (minimum 3.10; developed and tested with 3.14) – see below |
-| Rights | an administrator account for the installation |
+| Rights | an administrator account (Linux: root / sudo) for the installation |
 | Network | MailRouter (the Docker host) must reach the machine on the HTTPS port – **443** by default, any other port possible; firewalls between the networks included |
-| Time | the clocks of MailRouter and the machine may differ by at most 5 minutes (normally given by Windows time sync / NTP) |
+| Time | the clocks of MailRouter and the machine may differ by at most 5 minutes (normally given by Windows time sync / NTP / systemd-timesyncd / chrony) |
 
-## Installation
+## Installation (Windows)
 
 ### 1. Install Python
 
@@ -132,6 +135,96 @@ After the installation the executor is running but nobody may use it yet: no Mai
 All `python -m executor …` commands below are run as administrator in the program folder, as
 `.\.venv\Scripts\python.exe -m executor …`.
 
+## Installation (Linux)
+
+The executor runs as systemd service under its own unprivileged system user `mailrouter-executor`. It may use port
+443 without root rights (`CAP_NET_BIND_SERVICE`). Commands are usually **bash scripts** or any program; PowerShell 7
+(`pwsh`) works as well if installed.
+
+### 1. Install Python and git
+
+Python **3.10 or newer** with the `venv` module – the version of the distribution is fine:
+
+| Distribution | Command (as root) |
+|---|---|
+| Debian 12 / Ubuntu 22.04 / 24.04 | `apt install python3 python3-venv git` |
+| RHEL / Rocky / Alma 9 | `dnf install python3.12 git` (the default `python3` 3.9 is too old) |
+| SUSE 15 | `zypper install python312 git` |
+
+`install.sh` picks the newest `python3.x` it finds (3.14 … 3.10) – or the one given with `--python`.
+
+### 2. Copy the executor to the machine
+
+Into a folder that only root can change – the service runs this code. Recommended: `/opt/mailrouter-executor`.
+
+```bash
+sudo git clone https://github.com/joerg-hermanns/mailrouter-executor.git /opt/mailrouter-executor
+```
+
+(Without git: *Code → Download ZIP* on GitHub, unpack it to `/opt/mailrouter-executor`.)
+
+### 3. Run the installation script
+
+```bash
+cd /opt/mailrouter-executor
+sudo ./install.sh --name executor1.example.com
+```
+
+The script
+
+- creates the system user `mailrouter-executor`,
+- creates `.venv` in the program folder and installs the packages (`cryptography`, `PyYAML`, `requests`),
+- creates the data folder `/var/lib/mailrouter-executor` with `config.yaml`, `access.txt`, the TLS certificate, an
+  example script and the script template – owned by the service user, readable only by it and root,
+- installs and enables the systemd unit **mailrouter-executor** (start at boot, restart after a crash), opens the port
+  in **ufw** or **firewalld** if one of them is active, starts the service and prints the TLS fingerprint.
+
+| Option | Meaning |
+|---|---|
+| `--name a.example.com` | DNS name / IP for the certificate, repeatable (informational – MailRouter checks the fingerprint) |
+| `--port 8443` | HTTPS port (default **443**) |
+| `--user NAME` | another service account (created if missing) |
+| `--python /usr/bin/python3.12` | use exactly this Python |
+| `--data-dir /srv/executor` | another data folder |
+| `--no-firewall` / `--no-start` | do not open the port / do not start the service yet |
+
+Then continue with [Adding an executor to MailRouter](#adding-an-executor-to-mailrouter--step-by-step) – the commands
+there are the same on Linux, run as `sudo .venv/bin/python -m executor …` in `/opt/mailrouter-executor` (see below).
+
+### What is where (Linux)
+
+| Path | Content |
+|---|---|
+| `/opt/mailrouter-executor/` | program, `.venv`, `install.sh` |
+| `/var/lib/mailrouter-executor/config.yaml` | port, clients, commands |
+| `/var/lib/mailrouter-executor/access.txt` | addresses that may connect |
+| `/var/lib/mailrouter-executor/tls/` | certificate and private key |
+| `/var/lib/mailrouter-executor/scripts/` | your scripts (example `save-mail.sh`, template `mail-template.sh`) |
+| `/var/lib/mailrouter-executor/jobs/<date>/<job>/` | one folder per call (`mail.eml`, `mail.json`, `stdout.txt`, …) |
+| `/var/lib/mailrouter-executor/executor.log` | log; the same lines also in `journalctl -u mailrouter-executor` |
+| `/etc/systemd/system/mailrouter-executor.service` | the systemd unit (written by `service install`) |
+
+### Operating the service
+
+```bash
+sudo systemctl status mailrouter-executor        # running? last log lines
+sudo systemctl restart mailrouter-executor       # after changes in config.yaml
+sudo journalctl -u mailrouter-executor -f        # follow the log (start errors, crashes)
+cd /opt/mailrouter-executor
+sudo .venv/bin/python -m executor check          # validate config.yaml, show commands, clients, fingerprint
+sudo .venv/bin/python -m executor add-client mailrouter-prod
+sudo .venv/bin/python -m executor set-port 8443  # also moves the ufw / firewalld rule opened by install.sh
+```
+
+Run the `python -m executor` commands **with sudo**: the data folder belongs to the service user, and files written by
+root – also scripts you add to `scripts/` – are given back to it by every such command (so run `sudo … check`
+after adding a script). Without `--data`, `/var/lib/mailrouter-executor` is used.
+
+**Rights of the commands:** they run as user `mailrouter-executor` – give this user write access to the folders your
+scripts use (`sudo chown mailrouter-executor: /srv/invoices` or a group), or run the service under another account
+with `sudo ./install.sh --user NAME`. The service has no terminal: no prompts, `sudo` in scripts only with a
+`NOPASSWD` rule for exactly the command needed.
+
 ## Configuration
 
 `C:\ProgramData\MailRouterExecutor\config.yaml` – changes need `python -m executor service restart`
@@ -192,8 +285,23 @@ commands:
     wait: false           # answer at once, run in the background (always counts as success in MailRouter)
 ```
 
+On Linux:
+
+```yaml
+commands:
+  invoice-import:
+    bash: scripts/invoice-import.sh          # relative to the data folder; started as  /bin/bash <script> <args>
+    args: ["--queue", "{param:queue}", "--sender", "{sender}"]
+    timeout: 120
+  ticket-import:
+    run: ["/opt/ticket/bin/import", "--file", "{eml}"]
+```
+
 - `run:` is a list – program and arguments – and is started **without a shell**. Write `\\` for a backslash
   inside `"…"`. `powershell:` is a short form for a PowerShell script (`-NoProfile -ExecutionPolicy Bypass -File`).
+- `bash:` (Linux) starts a bash script, no execute bit needed. The arguments reach the script exactly as they are
+  (`"$1"`, `"$2"` – always quote them in the script); there is no shell in between, so text from the mail cannot run
+  commands. On Linux `powershell:` starts `pwsh` (PowerShell 7) if installed.
 - With `powershell:` every argument is passed in double quotes, and each `"-Name", "{value}"` pair in `args` is
   bound as `-Name:value`. So a value arrives verbatim even if it contains spaces, quotes, `$`, `;` or looks
   like a parameter itself (a subject `-Force` or `--`). Declare the script's parameters as `[string]`
@@ -274,6 +382,54 @@ no attachments and headers. The parser handles the usual MIME forms itself (mult
 quoted-printable, encoded and RFC 2231 file names, charsets); Outlook's `winmail.dat` (TNEF) is passed on as an
 attachment, not unpacked.
 
+### Bash template with mail functions (Linux)
+
+`scripts/mail-template.sh` is the counterpart of the PowerShell template: it collects the values and offers functions,
+you only write your logic at the end. The mail itself is read by `executor/mailtool.py` (Python standard library –
+MIME, attachments, encodings and file names are handled there, not in bash). Copy it under a new name – the template
+is replaced by every `install.sh` run.
+
+```bash
+sudo cp /var/lib/mailrouter-executor/scripts/mail-template.sh /var/lib/mailrouter-executor/scripts/invoice-import.sh
+```
+
+```yaml
+commands:
+  invoice-import:
+    bash: scripts/invoice-import.sh
+    args: ["--target", "/srv/invoices"]     # optional – extra parameters for mail_param
+    timeout: 120
+```
+
+| | |
+|---|---|
+| `$EML` `$JSON` `$JOB_DIR` `$SUBJECT` `$SENDER` `$RULE` … | all values the executor passes |
+| `mail_param NAME DEFAULT` | `params` of the MailRouter rule or `--NAME VALUE` of the script call |
+| `mail_subject`, `mail_sender [--address]`, `mail_recipients [--type to\|cc\|bcc] [--address]`, `mail_date`, `mail_body [--html]`, `mail_header NAME`, `mail_headers [GLOB]` | read the mail |
+| `mail_attachments` | one line per attachment: name, type, size, inline – filters `--name '*.pdf'`, `--type 'image/*'`, `--exclude-inline`, `--embedded`, `--min-size` |
+| `mail_save_attachments DIR` | save attachments (same filters, safe file names, `--if-exists rename\|overwrite\|skip`), prints the saved files |
+| `mail_test PATTERN` | exit code 0 if found – regex, `--wildcard` or `--fixed`, `--in subject,body,headers,from,recipients,attachment-names,…`, `--all` |
+| `mail_find PATTERN [--group NAME] [--first]` | prints what was found, e.g. an order number |
+| `safe_filename`, `log_info` / `log_warn` / `log_error` | file names from any text; output lines for `stdout.txt` / MailRouter |
+
+Example – save the PDFs of invoices:
+
+```bash
+if mail_test 'invoice|rechnung' --in subject,attachment-names; then
+    mapfile -t files < <(mail_save_attachments "$(mail_param target /srv/invoices)" --name '*.pdf' --exclude-inline)
+    log_info "saved: ${files[*]}"
+fi
+```
+
+Try it by hand with any saved mail (as the service user, so the rights are the same):
+
+```bash
+sudo -u mailrouter-executor bash /var/lib/mailrouter-executor/scripts/invoice-import.sh --eml /tmp/test.eml --target /tmp/out
+```
+
+`mailtool.py` can also be used directly from any other language: `python3 executor/mailtool.py --eml mail.eml
+attachments` (`--help` lists everything).
+
 ### Clients (MailRouter instances)
 
 Every MailRouter instance that may call this executor is a *client* with its own id and secret:
@@ -317,7 +473,9 @@ arrive from `203.0.113.10`.
 
 **On the Windows machine** (PowerShell as administrator, in `C:\Program Files\MailRouterExecutor`):
 
-1. Install Python and the executor as described under [Installation](#installation).
+1. Install Python and the executor as described under [Installation (Windows)](#installation-windows).
+   (On Linux the steps are the same: install with [`install.sh`](#installation-linux), run the commands as
+   `sudo .venv/bin/python -m executor …` in `/opt/mailrouter-executor`, files in `/var/lib/mailrouter-executor`.)
 2. Define the command(s) in `C:\ProgramData\MailRouterExecutor\config.yaml` under `commands:`, e.g.
    `ticket-import`, and check with `.\.venv\Scripts\python.exe -m executor check`.
 3. Authorise the MailRouter instance and copy the printed block:
@@ -409,6 +567,22 @@ fingerprint), start the service and enter the new fingerprint in every MailRoute
 
 Then delete `C:\Program Files\MailRouterExecutor` and – with clients, secrets and jobs – `C:\ProgramData\MailRouterExecutor`.
 
+**On Linux:**
+
+- *Update:* `cd /opt/mailrouter-executor && sudo git pull && sudo ./install.sh` – keeps `config.yaml`, `access.txt`,
+  the certificate and your scripts, updates packages, unit and templates, restarts the service. After an upgrade of
+  the distribution's Python (e.g. 3.12 → 3.13) just run `install.sh` again: it recreates `.venv`.
+- *Renew the certificate:* `sudo systemctl stop mailrouter-executor`, delete `tls/executor.crt` and `tls/executor.key`
+  in the data folder, `sudo .venv/bin/python -m executor init`, start the service, enter the new fingerprint in MailRouter.
+- *Uninstall:*
+
+  ```bash
+  cd /opt/mailrouter-executor
+  sudo .venv/bin/python -m executor service remove      # stops, disables and removes the unit, closes the port
+  sudo userdel mailrouter-executor
+  sudo rm -rf /opt/mailrouter-executor /var/lib/mailrouter-executor    # program; data incl. secrets and jobs
+  ```
+
 ## Troubleshooting
 
 The error appears with the mail in MailRouter (error folder, processed mails, log). On the executor see
@@ -429,6 +603,15 @@ The error appears with the mail in MailRouter (error folder, processed mails, lo
 | service does not start | `executor.log` / event log; often: port already in use (another program on 443 → `set-port`), `config.yaml` invalid (`check`), Python removed or installed for one user only (→ install for all users, run `install.ps1` again) |
 | `install.ps1` cannot be run | ZIP not unblocked (`Unblock-File`) or execution policy (`powershell -ExecutionPolicy Bypass -File .\install.ps1`) |
 | command works by hand but not from the service | it runs as LocalSystem / the service account: other user profile, no mapped drives (use `\\server\share`), no desktop; give the account the rights or use `-User` |
+
+| On Linux | Cause |
+|---|---|
+| service does not start | `sudo journalctl -u mailrouter-executor -n 50`; often: port in use (`sudo ss -ltnp 'sport = :443'` → `set-port`), `config.yaml` invalid (`check`) |
+| `install.sh`: Python 3.10 or newer not found / module 'venv' missing | install it (see [Installation (Linux)](#installation-linux)), on Debian / Ubuntu `python3-venv` |
+| `install.sh`: pip `CERTIFICATE_VERIFY_FAILED` | a company proxy breaks up HTTPS: add its root CA to the system (`/usr/local/share/ca-certificates/` + `update-ca-certificates`, RHEL: `/etc/pki/ca-trust/source/anchors/` + `update-ca-trust`) – `install.sh` makes pip use the system CAs |
+| `Permission denied` in a command | the command runs as user `mailrouter-executor`: give it rights to the folder / program, or `install.sh --user NAME` |
+| `pwsh: not found` | `powershell:` on Linux needs PowerShell 7 – or use `bash:` |
+| connection refused although the service runs | firewall: `sudo ufw status` / `sudo firewall-cmd --list-ports`; another firewall (cloud security group, nftables) must be opened by hand |
 
 Test the connection from any Windows machine with the project (shows the commands this client may run):
 
@@ -468,7 +651,9 @@ python -m executor test --url https://host --client NAME --secret … --fingerpr
 python -m executor service install|remove|start|stop|restart|status
 ```
 
-`--data <folder>` (or the environment variable `MRX_DATA`) selects another data folder.
+`--data <folder>` (or the environment variable `MRX_DATA`) selects another data folder. On Linux run the commands as
+`sudo .venv/bin/python -m executor …` in the program folder; `service install|remove|…` manages the systemd unit
+there (`--user`, `--firewall` for ufw / firewalld).
 
 ## Protocol
 
@@ -484,6 +669,9 @@ python -m executor service install|remove|start|stop|restart|status
 .\.venv\Scripts\python.exe -m pip install pytest
 .\.venv\Scripts\python.exe -m pytest -q
 ```
+
+On Linux: `.venv/bin/python -m pip install pytest && .venv/bin/python -m pytest -q` (the PowerShell tests are skipped
+there, the bash tests run with `/bin/bash`; on Windows they use Git Bash if installed).
 
 The tests start a real HTTPS server; if `mailrouter-office365` is next to this folder, they also check that
 MailRouter's client code talks to the executor correctly.

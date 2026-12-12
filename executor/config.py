@@ -123,10 +123,21 @@ def parse_command(name: str, raw: dict, where: str = "", base: Path | None = Non
         args = raw.get("args") or []
         if not isinstance(args, list):
             raise ConfigError(f"{where}command '{name}': 'args' must be a list [\"-Name\", \"{{value}}\", …]")
-        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                "-File", str(script)]
+        if os.name == "nt":
+            argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(script)]
+        else:                                                 # PowerShell 7 on Linux
+            argv = ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)]
         ps_args_at = len(argv)
         argv += [str(a) for a in args]
+    elif raw.get("bash"):
+        script = Path(str(raw["bash"]))
+        if base is not None and not script.is_absolute():
+            script = base / script
+        args = raw.get("args") or []
+        if not isinstance(args, list):
+            raise ConfigError(f"{where}command '{name}': 'args' must be a list [\"--name\", \"{{value}}\", …]")
+        argv = ["/bin/bash" if os.name != "nt" else "bash", str(script), *[str(a) for a in args]]
     elif raw.get("run"):
         run = raw["run"]
         argv = [str(a) for a in run] if isinstance(run, list) else None
@@ -134,7 +145,7 @@ def parse_command(name: str, raw: dict, where: str = "", base: Path | None = Non
             raise ConfigError(f"{where}command '{name}': 'run' must be a list [program, arg, …] "
                               "(no shell string – arguments are passed without a shell)")
     else:
-        raise ConfigError(f"{where}command '{name}': 'run' or 'powershell' missing")
+        raise ConfigError(f"{where}command '{name}': 'run', 'bash' or 'powershell' missing")
     if _PH.search(argv[0]):
         raise ConfigError(f"{where}command '{name}': the program itself must not contain placeholders")
     cmd = Command(name=name, argv=argv, cwd=str(raw["cwd"]) if raw.get("cwd") else None,

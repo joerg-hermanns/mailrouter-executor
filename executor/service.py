@@ -104,7 +104,7 @@ def _firewall_rule_exists() -> bool:
     return r.returncode == 0
 
 
-def update_firewall_port(port: int) -> None:
+def update_firewall_port(port: int, data: Path | None = None) -> None:
     """After a port change: move the firewall rule created by 'service install --firewall' (if there is one)."""
     if not _firewall_rule_exists():
         return

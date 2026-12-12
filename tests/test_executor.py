@@ -2,6 +2,7 @@
 import base64
 import importlib.util
 import json
+import os
 import socket
 import sys
 import time
@@ -83,7 +84,8 @@ def test_command_rules():
     with pytest.raises(cfgmod.ConfigError, match="program itself"):
         cfgmod.parse_command("x", {"run": ["{param:exe}"]})
     ps = cfgmod.parse_command("x", {"powershell": "scripts/a.ps1", "args": ["-S", "{subject}"]}, base=Path("C:/d"))
-    assert ps.argv[0] == "powershell.exe" and ps.argv[6] == str(Path("C:/d/scripts/a.ps1"))
+    assert ps.argv[ps.ps_args_at - 1] == str(Path("C:/d/scripts/a.ps1")) and ps.argv[ps.ps_args_at:] == ["-S", "{subject}"]
+    assert ps.argv[0] == ("powershell.exe" if os.name == "nt" else "pwsh")
 
 
 def write_config(tmp_path, commands: dict, clients: dict | None = None, access="127.0.0.1\n::1\n"):
@@ -226,7 +228,10 @@ MR = ROOT.parent / "mailrouter-office365" / "mailrouter" / "actions" / "executor
 @pytest.mark.skipif(not MR.exists(), reason="mailrouter-office365 not next to this project")
 def test_mailrouter_action_talks_to_executor(server):
     """The copy of the protocol in MailRouter must match the executor exactly."""
-    src = MR.read_text(encoding="utf-8").replace("from ..templating import render", "render = None") \
+    import re
+    src = re.sub(r"^from \.\.(\w+) import (.+)$",                      # MailRouter internals: not needed here
+                 lambda m: " = ".join(n.strip() for n in m.group(2).split(",")) + " = None",
+                 MR.read_text(encoding="utf-8"), flags=re.M) \
         .replace("from . import ActionContext, ActionError, register",
                  "class ActionError(Exception): pass\nActionContext = None\nregister = lambda c: c")
     mod = types.ModuleType("mr_executor")
@@ -267,8 +272,10 @@ def test_init_with_port(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "restrict_acl", lambda *a, **k: None)
     assert cli.main(["--data", str(tmp_path), "init", "--port", "9443", "--name", "localhost"]) == 0
     assert cfgmod.load(tmp_path).port == 9443
-    template = tmp_path / "scripts" / "mail-template.ps1"
-    assert template.read_bytes() == (cli.TEMPLATE_FILE).read_bytes()
+    src = cli.TEMPLATE_FILE if os.name == "nt" else cli.TEMPLATE_FILE_SH
+    template = tmp_path / "scripts" / src.name
+    assert template.read_bytes() == src.read_bytes()
+    assert (tmp_path / "scripts" / ("save-mail.ps1" if os.name == "nt" else "save-mail.sh")).exists()
     template.write_text("old", encoding="utf-8")                     # an update brings the current template
     assert cli.main(["--data", str(tmp_path), "init"]) == 0 and template.read_text(encoding="utf-8") != "old"
     assert cli.main(["--data", str(tmp_path), "add-client", "mr"]) == 0
@@ -326,3 +333,17 @@ def test_log_rotation_settings(tmp_path):
         (tmp_path / "config.yaml").write_text(json.dumps(raw), encoding="utf-8")
         with pytest.raises(cfgmod.ConfigError, match="logging"):
             cfgmod.load(tmp_path)
+
+
+def test_bash_command_and_systemd_unit(tmp_path):
+    from executor import service_linux
+    b = cfgmod.parse_command("x", {"bash": "scripts/a.sh", "args": ["--s", "{subject}"]}, base=Path("/d"))
+    assert b.argv[1] == str(Path("/d/scripts/a.sh")) and b.argv[2:] == ["--s", "{subject}"] and b.ps_args_at is None
+    assert b.argv[0] in ("/bin/bash", "bash")
+    with pytest.raises(cfgmod.ConfigError, match="'args' must be a list"):
+        cfgmod.parse_command("x", {"bash": "a.sh", "args": "--s x"})
+    from pathlib import PurePosixPath
+    unit = service_linux.unit_text(PurePosixPath("/var/lib/my data"), "mrx", "/opt/mrx/.venv/bin/python")
+    assert "User=mrx" in unit and "AmbientCapabilities=CAP_NET_BIND_SERVICE" in unit
+    assert 'ExecStart=/opt/mrx/.venv/bin/python -m executor --data "/var/lib/my data" run' in unit
+    assert 'WorkingDirectory="/var/lib/my data"' in unit
