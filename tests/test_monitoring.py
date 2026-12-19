@@ -83,7 +83,7 @@ def test_endpoints_with_jobs(server):
     ch = channels(r.json())
     assert ch["Health"] == mon.OK and ch["Jobs 24h"] == 0 and ch["Clients"] == 2 and ch["Commands"] == 5
     assert ch["Certificate days left"] >= 3640 and ch["Access list active"] == 1 and ch["Free disk space"] > 0
-    assert r.json()["prtg"]["text"].startswith("OK – 0 job(s) in 24 h")
+    assert r.json()["prtg"]["text"] == "0"
 
     # jobs: OK, exit code 3, timeout; requests: unknown command, not allowed command, wrong secret, wrong token
     assert call(server.url, "mr", SECRET, server.fp, "/v1/execute", {"command": "echo", "mail": {}})[1]["exit_code"] == 0
@@ -102,7 +102,8 @@ def test_endpoints_with_jobs(server):
     assert (ch["Jobs 24h"], ch["Jobs OK 24h"], ch["Jobs failed 24h"], ch["Jobs timed out 24h"]) == (3, 1, 1, 1)
     assert ch["Commands refused 24h"] == 2 and ch["Requests with wrong signature 24h"] == 2
     assert ch["Longest job 24h"] >= 1.0 and 0 <= ch["Last job age"] < 60 and ch["Uptime"] >= 0
-    text = data["prtg"]["text"]
+    assert data["prtg"]["text"] == "1"                                              # message: only the state
+    text = server.monitor.collect().text                                           # the reasons: CLI / health
     assert text.startswith("Warning: 2 job(s) not OK in 24 h (1 failed, 1 timed out: 1× echo, 1× slow)")
     assert "2 request(s) with wrong signature or token" in text and "unknown / not allowed commands" in text
     health = next(c for c in data["prtg"]["result"] if c["channel"] == "Health")
@@ -110,7 +111,7 @@ def test_endpoints_with_jobs(server):
 
     xml = ET.fromstring(get(server, f"/api/prtg?token={TOKEN}&format=xml").content)
     res = {r.findtext("Channel"): r.findtext("Value") for r in xml.findall("result")}
-    assert res["Jobs 24h"] == "3" and xml.findtext("text") == text
+    assert res["Jobs 24h"] == "3" and xml.findtext("text") == "1"
     assert xml.find("result").findtext("LimitMaxWarning") == "0"
 
     r = get(server, "/api/health?token=" + TOKEN)

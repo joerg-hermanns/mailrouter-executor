@@ -573,7 +573,7 @@ Wrong tokens count like wrong signatures: after 10 within 10 minutes the address
 
 | Channel | Meaning | Limit (sensor colour) |
 |---|---|---|
-| Health | 0 = OK, 1 = warning, 2 = error – the sensor message names the reason | warning > 0, error > 1 |
+| Health | 0 = OK, 1 = warning, 2 = error | warning > 0, error > 1 |
 | Uptime | seconds since the service started | |
 | Jobs 24h · Jobs OK 24h | commands run in the last 24 hours, of them with exit code 0 | |
 | Jobs failed / timed out / not started 24h | exit code ≠ 0 · killed after `timeout:` · program could not be started | warning > 0 |
@@ -590,8 +590,10 @@ Wrong tokens count like wrong signatures: after 10 within 10 minutes the address
 | Free disk space | MB free on the disk of the data folder | warning below `warn_free_disk_mb` (1024), error below 100 |
 | Job folder size | MB in `jobs` (kept `keep_jobs_days`) | |
 
-The sensor message says what is wrong, e.g.
-`Warning: 2 job(s) not OK in 24 h (1 failed, 1 timed out: 1× invoice-import, 1× ticket-import)`.
+The sensor message is only the state (`0`, `1` or `2`). What is wrong shows `python -m executor monitoring` on the
+machine and `/api/health` (`problems`, `warnings`), e.g.
+`Warning: 2 job(s) not OK in 24 h (1 failed, 1 timed out: 1× invoice-import, 1× ticket-import)` – the channels show
+it too.
 Job figures come from the job folders, so they are right after a restart too; refused requests and logged lines are
 counted by the running service since its start. A failed job keeps the sensor yellow for 24 hours – acknowledge it in
 PRTG or change the channel limits there (PRTG takes the limits over when it creates a channel, later changes only in

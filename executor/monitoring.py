@@ -6,8 +6,8 @@
 The token is set in config.yaml (monitoring: token:, python -m executor monitoring --new-token) and may also be sent
 as header X-Executor-Token. The address of the PRTG probe must be in access.txt like any other client.
 
-The answer is {"prtg": {"result": [channels…], "text": "…"}}. The channel "Health" is 0 = OK, 1 = warning,
-2 = error, with limits, so the sensor turns yellow / red by itself (PRTG takes the limits over when it creates a
+The answer is {"prtg": {"result": [channels…], "text": "0"}} – the message is only the state. The channel
+"Health" is 0 = OK, 1 = warning, 2 = error, with limits, so the sensor turns yellow / red by itself (PRTG takes the limits over when it creates a
 channel). Figures for the last 24 hours come from the job folders (they survive a restart); refused requests and
 logged errors are counted in memory since the service started.
 """
@@ -334,7 +334,7 @@ def channels(m: Metrics, warn_cert_days: int = 30, warn_free_disk_mb: int = 1024
 
 
 def prtg_json(m: Metrics, mon=None) -> dict:
-    return {"prtg": {"result": channels(m, *_limits(mon)), "text": m.text}}
+    return {"prtg": {"result": channels(m, *_limits(mon)), "text": prtg_text(m)}}
 
 
 def prtg_xml(m: Metrics, mon=None) -> str:
@@ -348,8 +348,14 @@ def prtg_xml(m: Metrics, mon=None) -> str:
         parts.append("  <result>")
         parts += [f"    <{names[k]}>{escape(str(v))}</{names[k]}>" for k, v in c.items()]
         parts.append("  </result>")
-    parts += [f"  <text>{escape(m.text)}</text>", "</prtg>"]
+    parts += [f"  <text>{escape(prtg_text(m))}</text>", "</prtg>"]
     return "\n".join(parts)
+
+
+def prtg_text(m: Metrics) -> str:
+    """The sensor message in PRTG: only the state 0 / 1 / 2 (the reasons are in /api/health and in
+    "python -m executor monitoring")."""
+    return str(m.health)
 
 
 def prtg_error(text: str) -> dict:
