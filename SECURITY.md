@@ -6,7 +6,7 @@ Questions about installation or usage are not answered.
 ## Reporting a vulnerability
 
 Hints about **real security vulnerabilities** are very welcome – thank you in advance! The executor starts
-programs on Windows machines, so problems with authentication, the access list or command execution matter most.
+programs on Windows and Linux machines, so problems with authentication, the access list or command execution matter most.
 
 - Please report them **privately** via the repository's *Security* tab → **Report a vulnerability**, not as a public
   issue, so the problem can be fixed before it becomes known.

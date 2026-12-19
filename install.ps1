@@ -9,6 +9,8 @@
       .\install.ps1 -Port 8443                        # other HTTPS port (default 443, e.g. when IIS uses 443)
       .\install.ps1 -PythonVersion 3.14               # use exactly this Python (default: newest installed)
       .\install.ps1 -User "NT SERVICE\MailRouterExecutor"   # run under a virtual service account
+      .\install.ps1 -DataDir D:\MailRouterExecutor    # other data folder
+      .\install.ps1 -NoFirewall -NoStart              # no firewall rule / do not start the service yet
       .\install.ps1 -Uninstall                        # remove the service, its firewall rule and .venv
       .\install.ps1 -Uninstall -RemoveData            # ... and the data folder (config, secrets, certificate, jobs)
   Steps: Python environment (.venv) + packages, data folder (config.yaml, access.txt, TLS certificate, restricted
@@ -18,18 +20,19 @@
 #>
 param(
     [string]$DataDir = "$env:ProgramData\MailRouterExecutor",
-    [string[]]$Names = @(),
-    [int]$Port = 0,
+    [string[]]$Names = @(),  # extra DNS names / IPs for the certificate (only used when a new one is created)
+    [int]$Port = 0,          # 0 = keep the port of config.yaml (443 for a new installation)
     [string]$PythonVersion = "",
-    [string]$User = "",
+    [string]$User = "",      # empty = LocalSystem
     [switch]$NoFirewall,
     [switch]$NoStart,
     [switch]$Uninstall,      # remove the service, the firewall rule and .venv (data folder kept)
     [switch]$RemoveData      # with -Uninstall: delete the data folder too
 )
-$ErrorActionPreference = "Stop"
-Set-Location $PSScriptRoot
+$ErrorActionPreference = "Stop"     # cmdlet errors abort; native programs are checked via $LASTEXITCODE
+Set-Location $PSScriptRoot          # relative paths below (.venv, requirements.txt) refer to the program folder
 
+# service, firewall and the ACL of the data folder all need administrator rights
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "Please run this script in a PowerShell started as administrator."
@@ -37,9 +40,11 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 if ($RemoveData -and -not $Uninstall) { throw "-RemoveData only together with -Uninstall." }
 
 # ---------------------------------------------------------------- uninstall
+# Prefer "service remove" of the program itself; fall back to sc.exe when .venv is missing or broken, so a
+# damaged installation can always be removed.
 if ($Uninstall) {
-    $serviceName = "MailRouterExecutor"
-    $firewallRule = "MailRouter Executor (HTTPS)"
+    $serviceName = "MailRouterExecutor"                 # = SERVICE_NAME in executor\service.py
+    $firewallRule = "MailRouter Executor (HTTPS)"       # = FIREWALL_RULE in executor\service.py
     $venvPy = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
     $svc = Get-Service $serviceName -ErrorAction SilentlyContinue
     if ($svc) {
@@ -93,6 +98,9 @@ if ($Uninstall) {
     return
 }
 
+# ---------------------------------------------------------------- install / update
+# The service runs the Python code of this folder with the service account's rights, so the folder must not be
+# writable by ordinary users.
 if ($PSScriptRoot -like "$env:SystemDrive\Users\*") {
     Write-Warning ("The program folder is inside a user profile. The service runs this code as " +
                    "$(if ($User) { $User } else { 'LocalSystem' }) - anyone who can change these files can run " +
@@ -100,6 +108,7 @@ if ($PSScriptRoot -like "$env:SystemDrive\Users\*") {
 }
 
 # ---------------------------------------------------------------- Python
+# Prefer the launcher "py" (can pick a version: py -3.14); without it fall back to python.exe on the PATH.
 $python = Get-Command py -ErrorAction SilentlyContinue
 if ($python) {
     $pyArgs = @(if ($PythonVersion) { "-$PythonVersion" } else { "-3" })
@@ -115,13 +124,14 @@ if ($LASTEXITCODE -ne 0 -or -not $pyVersion) { throw "Python $PythonVersion not 
 & $python.Source @pyArgs -c "import sys; assert sys.version_info >= (3, 10)"
 if ($LASTEXITCODE -ne 0) { throw "Python 3.10 or newer is required (found $pyVersion)." }
 $pyPath = & $python.Source @pyArgs -c "import sys; print(sys.executable)"
+# the service runs the base interpreter (not the .venv launcher), so it must be readable for the service account
 if ($pyPath -like "$env:SystemDrive\Users\*") {
     Write-Warning ("Python is installed for one user only ($pyPath). The service account may not be able to use " +
                    "it - reinstall Python with 'Install for all users' (see README).")
 }
 Write-Host "Python $pyVersion ($pyPath)"
 
-# the running service keeps files of .venv open
+# the running service keeps files of .venv open (pip could not replace them); $svc is reused below
 $svc = Get-Service MailRouterExecutor -ErrorAction SilentlyContinue
 if ($svc -and $svc.Status -ne "Stopped") {
     Write-Host "Stopping the service ..."
@@ -147,6 +157,8 @@ if (-not (Test-Path .venv)) {
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
 # ------------------------------------------------------------ data folder
+# init keeps existing files (config.yaml, access.txt, certificate); it only creates what is missing, sets the
+# port if -Port was given and restricts the folder's permissions.
 $nameArgs = @(); foreach ($n in $Names) { $nameArgs += @("--name", $n) }
 if ($Port -gt 0) { $nameArgs += @("--port", $Port) }
 & $venvPy -m executor --data $DataDir init @nameArgs
@@ -156,6 +168,7 @@ if ($LASTEXITCODE -ne 0) { throw "init failed" }
 $svcArgs = @("--data", $DataDir, "service", "install")
 if ($User) { $svcArgs += @("--user", $User) }
 if (-not $NoFirewall) { $svcArgs += "--firewall" }
+# re-register on updates, so the service picks up a changed Python path, account or command line
 if ($svc) {
     Write-Host "Service already installed - installing it again ..."
     & $venvPy -m executor --data $DataDir service remove | Out-Null

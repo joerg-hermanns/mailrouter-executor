@@ -13,6 +13,10 @@ It is an additional layer: every request must also carry a valid signature (see 
 DNS names are resolved forward (A and AAAA) every DNS_REFRESH seconds and additionally right away when a
 request from an unknown address arrives (at most every MISS_REFRESH seconds), so a changed dynamic address
 is accepted within seconds. If a name cannot be resolved, its last addresses stay valid for STALE_MAX seconds.
+
+The server calls AccessList.check() for every new connection, before the TLS handshake (see server.py). An empty
+list or "enabled: no" means no restriction, so a fresh installation cannot lock anybody out. IPv4-mapped IPv6
+addresses (::ffff:192.0.2.1, as seen on a dual-stack socket) are compared as plain IPv4.
 """
 from __future__ import annotations
 
@@ -35,6 +39,7 @@ MISS_REFRESH = 15         # an unknown client triggers a new lookup at most this
 STALE_MAX = 3600          # keep the last addresses of a name that cannot be resolved this long
 FILE_CHECK = 2            # check the file for changes at most every … seconds
 
+# RFC 1123 host name (lower case, max. 253 characters, labels of 1–63 characters, optional trailing dot)
 _HOSTNAME = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.?$")
 HEADER = """\
 # MailRouter Executor access list – only these addresses may connect to the executor.
@@ -46,7 +51,8 @@ HEADER = """\
 
 @dataclass
 class Entry:
-    value: str                       # as written: IP, network or host name
+    """One line of access.txt."""
+    value: str                      # as written: IP, network or host name
     note: str = ""
     network: object = None           # ipaddress network for IPs/CIDRs, None for DNS names
 
@@ -57,13 +63,19 @@ class Entry:
 
 @dataclass
 class Resolved:
+    """DNS state of one name: the addresses that currently count as allowed for it."""
     ips: set = field(default_factory=set)
     at: float = 0.0                  # last successful lookup
     tried: float = 0.0               # last attempt
-    error: str | None = None
+    error: str | None = None         # last lookup error (None after a successful lookup)
 
 
 def parse_entry(value: str, note: str = "") -> tuple[Entry | None, str | None]:
+    """Parses one entry: returns (entry, None), (None, error message) or (None, None) for an empty value.
+
+    IP addresses and networks become an ipaddress network (host bits of a CIDR are ignored); everything else
+    must be a valid host name and is stored lower case without a trailing dot.
+    """
     value = value.strip()
     if not value:
         return None, None
@@ -72,13 +84,18 @@ def parse_entry(value: str, note: str = "") -> tuple[Entry | None, str | None]:
     except ValueError:
         pass
     host = value.lower()
+    # an invalid IP / CIDR (e.g. 300.1.2.3, 10.0.0.0/33) must not be taken for a host name
     if "/" in host or ":" in host or not _HOSTNAME.match(host) or re.fullmatch(r"[\d.]+", host):
         return None, f"'{value}' is neither an IP address, a network nor a DNS name"
     return Entry(host.rstrip("."), note.strip()), None
 
 
 def parse_text(text: str) -> tuple[bool, list[Entry], list[str]]:
-    """Returns (enabled, entries, problems)."""
+    """Parses the content of access.txt. Returns (enabled, entries, problems).
+
+    Invalid lines are reported in `problems` and skipped – the rest of the list still applies. Duplicates are
+    dropped. Without an "enabled:" line the list is enabled.
+    """
     enabled, entries, problems = True, [], []
     for n, raw in enumerate(text.splitlines(), 1):
         line, _, note = raw.partition("#")
@@ -98,6 +115,7 @@ def parse_text(text: str) -> tuple[bool, list[Entry], list[str]]:
 
 
 def render_text(enabled: bool, entries: list[Entry]) -> str:
+    """File content for access.txt (header, enabled line, one entry per line with aligned comments)."""
     width = max([len(e.value) for e in entries] + [20])
     lines = [HEADER, f"enabled: {'yes' if enabled else 'no'}", ""]
     for e in entries:
@@ -106,11 +124,13 @@ def render_text(enabled: bool, entries: list[Entry]) -> str:
 
 
 def _default_resolve(name: str) -> set[str]:
+    """All A and AAAA addresses of `name` (scope id of link-local IPv6 addresses removed). Raises OSError."""
     infos = socket.getaddrinfo(name, None, proto=socket.IPPROTO_TCP)
     return {i[4][0].split("%")[0] for i in infos}
 
 
 def _ip(value: str | None):
+    """Normalised ipaddress object (no scope id, IPv4-mapped IPv6 -> IPv4) or None if `value` is no address."""
     try:
         ip = ipaddress.ip_address((value or "").split("%")[0])
     except ValueError:
@@ -119,15 +139,22 @@ def _ip(value: str | None):
 
 
 class AccessList:
+    """The live access list of one access.txt.
+
+    The file is re-read when its modification time changes (checked at most every FILE_CHECK seconds, on
+    check() and in the background thread). DNS names are resolved by a daemon thread that starts with the
+    first check(). `resolve`, `background` and `clock` are injectable for tests. Thread-safe.
+    """
+
     def __init__(self, path: Path, resolve: Callable[[str], set] | None = None, background: bool = True,
                  clock: Callable[[], float] = time.monotonic):
         self.path = Path(path)
         self.resolve_fn = resolve or _default_resolve
         self.background = background
         self.clock = clock
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()     # guards enabled / entries / resolved
         self._mtime: float | None = None
-        self._checked = -1e9
+        self._checked = -1e9               # "long ago", so the first call does its work at once
         self._last_miss_refresh = -1e9
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -137,6 +164,11 @@ class AccessList:
 
     # ------------------------------------------------------------- file
     def _reload(self, force: bool = False) -> None:
+        """Re-reads access.txt if it changed (or always with `force`), then resolves new DNS names.
+
+        A missing or unreadable file means "no restriction" – logged as an error for an unreadable file.
+        Resolved addresses of names that are still in the list are kept.
+        """
         now = self.clock()
         if not force and now - self._checked < FILE_CHECK:
             return
@@ -161,12 +193,14 @@ class AccessList:
             self.enabled, self.entries, self.problems = enabled, entries, problems
             names = {e.value for e in entries if e.is_dns}
             self.resolved = {n: r for n, r in self.resolved.items() if n in names}
-        if mtime is not None or not force:
+        if mtime is not None or not force:       # no log line at start-up when there is no file
             log.info("Access list loaded: %s, %d entries%s", "on" if self.active else "off", len(entries),
                      f", {len(problems)} invalid" if problems else "")
         self.refresh_dns(only_missing=True)
 
     def save(self, enabled: bool, entries: list[Entry]) -> None:
+        """Writes access.txt atomically (temporary file + rename, so a reader never sees half a file) and
+        applies it at once. Kept from MailRouter's copy; the executor's list is edited by hand."""
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(render_text(enabled, entries), encoding="utf-8")
         os.replace(tmp, self.path)
@@ -179,6 +213,10 @@ class AccessList:
 
     # -------------------------------------------------------------- DNS
     def refresh_dns(self, only_missing: bool = False, names: list[str] | None = None) -> None:
+        """Resolves `names`, or all DNS entries (only those never resolved with `only_missing`).
+
+        The lookups run outside the lock, so a slow DNS server does not block check() for IP entries.
+        """
         with self._lock:
             todo = names or [e.value for e in self.entries if e.is_dns
                              and (not only_missing or e.value not in self.resolved)]
@@ -186,6 +224,8 @@ class AccessList:
             self._resolve(name)
 
     def _resolve(self, name: str) -> None:
+        """Looks up one name and stores the result. On failure the last addresses stay valid until they are
+        STALE_MAX seconds old; the warning is logged only once per failure streak."""
         now = self.clock()
         try:
             ips = {str(_ip(a)) for a in self.resolve_fn(name) if _ip(a)}
@@ -207,6 +247,7 @@ class AccessList:
                 self.resolved[name] = Resolved(keep, old.at, now, str(exc))
 
     def _loop(self) -> None:
+        """Background thread: every 5 s pick up file changes and re-resolve names older than DNS_REFRESH."""
         while not self._stop.wait(5):
             try:
                 self._reload()
@@ -220,14 +261,16 @@ class AccessList:
                 log.warning("Access list refresh failed: %s", exc)
 
     def _ensure_thread(self) -> None:
+        """Starts the background thread once (lazily, so tools that only read the list start no thread)."""
         if self.background and self._thread is None:
-            with self._lock:
+            with self._lock:                  # double-checked: two connections may arrive at the same time
                 if self._thread is None:
                     self._thread = threading.Thread(target=self._loop, name="access-dns", daemon=True)
                     self._thread.start()
 
     # ------------------------------------------------------------ check
     def _matches(self, ip) -> Entry | None:
+        """First entry that allows `ip` (a normalised ipaddress object), or None."""
         with self._lock:
             for e in self.entries:
                 if e.network is not None:
@@ -238,7 +281,10 @@ class AccessList:
         return None
 
     def check(self, address: str | None) -> tuple[bool, Entry | None]:
-        """(allowed, matching entry). Unknown clients trigger one fresh DNS lookup (rate-limited)."""
+        """(allowed, matching entry). Unknown clients trigger one fresh DNS lookup (rate-limited).
+
+        Returns (True, None) when the list is not active. An address that cannot be parsed is refused.
+        """
         self._ensure_thread()
         self._reload()
         if not self.active:
@@ -247,6 +293,8 @@ class AccessList:
         if ip is None:
             return False, None
         hit = self._matches(ip)
+        # maybe a dynamic address has just changed: resolve all names again, but at most every MISS_REFRESH
+        # seconds, so unknown addresses (scanners) cannot turn the executor into a DNS query generator
         if hit is None and any(e.is_dns for e in self.entries):
             now = self.clock()
             if now - self._last_miss_refresh >= MISS_REFRESH:
@@ -256,7 +304,12 @@ class AccessList:
         return hit is not None, hit
 
     def would_allow(self, enabled: bool, entries: list[Entry], address: str | None) -> bool:
-        """Would this new list still let `address` in?"""
+        """Would this new list still let `address` in?
+
+        Meant for a check before saving a changed list, so an admin does not lock themselves out. Kept from
+        MailRouter's copy of this module; the executor itself does not call it. Resolves the DNS names
+        directly (no cache); names that cannot be resolved do not match.
+        """
         if not enabled or not entries:
             return True
         ip = _ip(address)
@@ -275,6 +328,8 @@ class AccessList:
         return False
 
     def status(self) -> list[dict]:
+        """One dict per entry for display: value, note, whether it is a DNS name, its current addresses,
+        the last lookup error and the age of the last successful lookup in seconds."""
         with self._lock:
             return [{"value": e.value, "note": e.note, "dns": e.is_dns,
                      "ips": sorted(self.resolved.get(e.value, Resolved()).ips) if e.is_dns else [],

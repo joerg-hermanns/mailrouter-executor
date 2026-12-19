@@ -7,9 +7,21 @@ The token is set in config.yaml (monitoring: token:, python -m executor monitori
 as header X-Executor-Token. The address of the PRTG probe must be in access.txt like any other client.
 
 The answer is {"prtg": {"result": [channels…], "text": "0"}} – the message is only the state. The channel
-"Health" is 0 = OK, 1 = warning, 2 = error, with limits, so the sensor turns yellow / red by itself (PRTG takes the limits over when it creates a
-channel). Figures for the last 24 hours come from the job folders (they survive a restart); refused requests and
-logged errors are counted in memory since the service started.
+"Health" is 0 = OK, 1 = warning, 2 = error, with limits, so the sensor turns yellow / red by itself (PRTG takes
+the limits over when it creates a channel). The reasons are in /api/health and "python -m executor monitoring".
+
+Two sources of figures:
+  * job folders (runner.py): jobs of the last 24 hours, read from result.json / mail.json – they survive a
+    restart and are also available to the CLI, which has no running service
+  * in-memory counters (Events, LogCounter, Runner.running, the failure / access lists of the server):
+    refused requests, logged errors etc. since the service started, at most the last 24 hours
+`Monitor.collect` caches the result for CACHE_SECONDS (several sensors / probes polling at once read the
+folders only once) and the size of the job folder for SIZE_CACHE_SECONDS.
+
+Health verdict: a problem (error) is something that stops MailRouter from using the executor – TLS certificate
+missing / expired, less than DISK_ERROR_MB free. Everything that needs a look but still works is a warning
+(failed jobs, wrong signatures, blocked addresses, logged errors, certificate expiring soon, little disk space,
+no client, access.txt off).
 """
 from __future__ import annotations
 
@@ -40,12 +52,18 @@ DISK_ERROR_MB = 100           # below this the data folder's disk is an error (j
 
 
 def new_token() -> str:
+    """A random monitoring token (32 URL-safe characters – it is sent as query parameter)."""
     return secrets.token_urlsafe(24)
 
 
 # ------------------------------------------------------------------------------------------ live counters
 class Events:
-    """Timestamps of events of the last 24 hours, counted in memory (bounded)."""
+    """Timestamps of events of the last 24 hours, counted in memory (bounded).
+
+    The server calls add() (wrong signature / token, refused command, connection refused by access.txt),
+    LogCounter adds the logged errors / warnings. Each kind keeps at most `maxlen` timestamps, so a flood
+    of requests cannot use up memory (the count then stops at maxlen). `clock` is replaceable for tests.
+    """
 
     KINDS = ("auth_failed", "command_refused", "access_refused", "errors_logged", "warnings_logged")
 
@@ -56,10 +74,12 @@ class Events:
         self._events = {k: deque(maxlen=maxlen) for k in self.KINDS}
 
     def add(self, kind: str) -> None:
+        """Records one event now; `kind` must be one of KINDS."""
         with self._lock:
             self._events[kind].append(self.clock())
 
     def count(self, kind: str, seconds: int = DAY) -> int:
+        """Events of this kind in the last `seconds`; older timestamps are dropped on the way."""
         limit = self.clock() - seconds
         with self._lock:
             q = self._events[kind]
@@ -82,6 +102,8 @@ class LogCounter(logging.Handler):
 # ------------------------------------------------------------------------------------------------- metrics
 @dataclass
 class Metrics:
+    """All figures of one collection plus the verdict. Fields become /api/health keys and PRTG channels."""
+
     health: int = OK
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -91,12 +113,13 @@ class Metrics:
     jobs_failed: int = 0                  # exit code ≠ 0
     jobs_timeout: int = 0
     jobs_not_started: int = 0             # the program could not be started at all
-    jobs_running: int = 0
+    jobs_running: int = 0                 # started and not ended, including jobs waiting for a slot
     max_parallel_jobs: int = 0
     avg_seconds: float = 0.0
     max_seconds: float = 0.0
     last_job_age: int = -1                # seconds since the last job finished, -1 = none in 24 h
-    auth_failed: int = 0                  # wrong signature / secret / clock / monitoring token (since the start, 24 h)
+    # the following counters are in memory: last 24 h, but only since the service started
+    auth_failed: int = 0                  # wrong signature / secret / clock / monitoring token
     command_refused: int = 0              # unknown or not allowed command, inline not allowed
     access_refused: int = 0               # connections refused by access.txt
     addresses_blocked: int = 0            # currently blocked after repeated authentication failures
@@ -104,17 +127,18 @@ class Metrics:
     warnings_logged: int = 0
     clients: int = 0
     commands: int = 0
-    access_list_on: int = 0
-    cert_days_left: int = -1
-    disk_free_mb: float = 0.0
+    access_list_on: int = 0               # 1 = access.txt is enabled (int: it is a PRTG channel)
+    cert_days_left: int = -1              # -1 = certificate missing / unreadable, 0 = expired (or today)
+    disk_free_mb: float = 0.0             # free space on the data folder's disk, -1 = unknown
     jobs_folder_mb: float = 0.0
-    failing_commands: dict[str, int] = field(default_factory=dict)
+    failing_commands: dict[str, int] = field(default_factory=dict)   # command name -> jobs not OK in 24 h
     version: str = __version__
     host: str = ""
-    collected: str = ""
+    collected: str = ""                   # local time of the collection, ISO 8601
 
     @property
     def text(self) -> str:
+        """One line with the state and its reasons – for the CLI (the PRTG message is prtg_text)."""
         head = HEALTH_TEXT[self.health]
         if self.problems or self.warnings:
             head += ": " + "; ".join(self.problems + self.warnings)
@@ -124,9 +148,11 @@ class Metrics:
 
 
 def _cert_days_left(cert: Path, now: dt.datetime) -> int | None:
+    """Whole days until the certificate expires (negative = expired), None if it cannot be read."""
     try:
         from cryptography import x509
         c = x509.load_pem_x509_certificate(Path(cert).read_bytes())
+        # not_valid_after_utc exists from cryptography 42 on; older versions only have the naive UTC value
         end = getattr(c, "not_valid_after_utc", None) or c.not_valid_after.replace(tzinfo=dt.timezone.utc)
         return int((end - now).total_seconds() // DAY)
     except Exception as exc:              # missing / unreadable: reported as unknown
@@ -135,6 +161,8 @@ def _cert_days_left(cert: Path, now: dt.datetime) -> int | None:
 
 
 def _folder_mb(path: Path) -> float:
+    """Total size of all files below `path` in MB. Iterative (no recursion limit), symlinks are not
+    followed, files that vanish or cannot be read meanwhile are skipped."""
     total = 0
     stack = [path]
     while stack:
@@ -154,9 +182,15 @@ def _folder_mb(path: Path) -> float:
 
 
 def _jobs(work_dir: Path, now: float):
-    """(finished at, result, command) of every job of the last 24 hours, newest folders first."""
+    """(finished at, result, command) of every job of the last 24 hours, newest folders first.
+
+    "Finished at" is the modification time of result.json; jobs without it are still running (or were
+    refused while preparing) and are skipped. Unreadable files give an empty result / command "?".
+    At most MAX_JOBS_READ jobs are read.
+    """
     today = dt.date.fromtimestamp(now)
     n = 0
+    # 24 hours always lie within today's and yesterday's day folder
     for day in (today, today - dt.timedelta(days=1)):
         folder = Path(work_dir) / day.isoformat()
         try:
@@ -186,7 +220,12 @@ def _jobs(work_dir: Path, now: float):
 
 
 class Monitor:
-    """Collects the metrics for one executor (server). Cached for CACHE_SECONDS."""
+    """Collects the metrics for one executor (server). Cached for CACHE_SECONDS.
+
+    `cfg` is the Config. The live sources are optional: the server passes its Events, Runner, failure
+    tracker (blocked addresses) and AccessList; the CLI passes none and gets only the figures from the job
+    folders, certificate and disk (uptime 0, counters 0).
+    """
 
     def __init__(self, cfg, events: Events | None = None, runner=None, failures=None, access=None):
         self.cfg, self.runner, self.failures, self.access = cfg, runner, failures, access
@@ -196,6 +235,8 @@ class Monitor:
         self._size: tuple[float, float] | None = None
 
     def collect(self, use_cache: bool = True) -> Metrics:
+        """The current metrics (cached unless use_cache is False). Thread-safe: parallel polls wait for
+        one collection instead of reading the job folders several times."""
         with self._lock:
             if use_cache and self._cached and time.monotonic() - self._cached[0] < CACHE_SECONDS:
                 return self._cached[1]
@@ -269,7 +310,7 @@ class Monitor:
         elif 0 <= m.disk_free_mb < mon.warn_free_disk_mb:
             m.warnings.append(f"{m.disk_free_mb:.0f} MB free on the data folder's disk")
         bad = m.jobs_failed + m.jobs_timeout + m.jobs_not_started
-        if bad:
+        if bad:                           # e.g. "3 job(s) not OK in 24 h (2 failed, 1 timed out: 2× import, 1× x)"
             parts = [f"{n}× {c}" for c, n in sorted(m.failing_commands.items(), key=lambda x: (-x[1], x[0]))[:5]]
             kinds = [f"{n} {w}" for n, w in ((m.jobs_failed, "failed"), (m.jobs_timeout, "timed out"),
                                              (m.jobs_not_started, "could not start")) if n]
@@ -292,6 +333,7 @@ class Monitor:
 
 # --------------------------------------------------------------------------------------------- PRTG format
 def _ch(name: str, value, unit: str = "Count", **extra) -> dict:
+    """One PRTG channel. Floats need "float": 1, otherwise PRTG rounds them; `extra` are limit settings etc."""
     c = {"channel": name, "value": value, "unit": unit}
     if isinstance(value, float):
         c["float"] = 1
@@ -301,6 +343,10 @@ def _ch(name: str, value, unit: str = "Count", **extra) -> dict:
 
 
 def channels(m: Metrics, warn_cert_days: int = 30, warn_free_disk_mb: int = 1024) -> list[dict]:
+    """The PRTG channels. Limits (limitmode=1) are only applied by PRTG when it creates a channel; changing
+    them here later has no effect on existing sensors. "limitmaxwarning=0" = warning as soon as the count
+    is above 0; "limitminwarning=0.5" on a 0/1 value = warning at 0. The channel names are the identity of
+    a channel in PRTG – renaming one creates a new channel."""
     return [
         _ch("Health", m.health, "Custom", customunit="0=OK 1=Warn 2=Err", limitmode=1, limitmaxwarning=0,
             limitmaxerror=1, limitwarningmsg="MailRouter Executor needs attention",
@@ -334,10 +380,12 @@ def channels(m: Metrics, warn_cert_days: int = 30, warn_free_disk_mb: int = 1024
 
 
 def prtg_json(m: Metrics, mon=None) -> dict:
+    """The answer for "HTTP Data Advanced" in JSON; `mon` (config Monitoring) supplies the warning limits."""
     return {"prtg": {"result": channels(m, *_limits(mon)), "text": prtg_text(m)}}
 
 
 def prtg_xml(m: Metrics, mon=None) -> str:
+    """The same as prtg_json in PRTG's XML format (&format=xml); the XML tags are CamelCase."""
     names = {"channel": "Channel", "value": "Value", "unit": "Unit", "customunit": "CustomUnit",
              "limitmode": "LimitMode", "limitmaxwarning": "LimitMaxWarning", "limitmaxerror": "LimitMaxError",
              "limitminwarning": "LimitMinWarning", "limitminerror": "LimitMinError",
@@ -359,6 +407,8 @@ def prtg_text(m: Metrics) -> str:
 
 
 def prtg_error(text: str) -> dict:
+    """PRTG's error answer (token wrong / monitoring off / collecting failed): the sensor goes red with
+    this text."""
     return {"prtg": {"error": 1, "text": f"MailRouter Executor: {text}"}}
 
 
@@ -369,4 +419,5 @@ def health_json(m: Metrics) -> dict:
 
 
 def _limits(mon) -> tuple[int, int]:
+    """(warn_cert_days, warn_free_disk_mb) from the config, or the defaults."""
     return (mon.warn_cert_days, mon.warn_free_disk_mb) if mon is not None else (30, 1024)

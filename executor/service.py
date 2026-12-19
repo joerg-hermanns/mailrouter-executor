@@ -3,6 +3,11 @@
 The service runs   <python.exe> <project>\\service_host.py --data <folder> service-host
 (or, for a PyInstaller build,  mailrouter-executor.exe --data <folder> service-host). The base interpreter is
 used instead of the venv launcher because the service control manager must talk to the process it started.
+(On Windows .venv\\Scripts\\python.exe is only a launcher that starts the real interpreter as a child process.)
+
+`manage()` implements `python -m executor service install|remove|start|stop|restart|status`; `host()` is the
+entry point inside the service process, which then runs the same server as `python -m executor run`
+(__main__.run_until). The Linux counterpart with the same functions is service_linux.py.
 """
 from __future__ import annotations
 
@@ -19,25 +24,30 @@ DISPLAY_NAME = "MailRouter Executor"
 DESCRIPTION = ("Runs configured commands for authorised MailRouter instances (HTTPS webhook, "
                "signed requests, access.txt).")
 FIREWALL_RULE = "MailRouter Executor (HTTPS)"
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1]           # program folder (contains service_host.py)
 
 log = logging.getLogger(__name__)
+# data folder of the hosted service; set by host() – pywin32 creates the service class itself, so it cannot be
+# passed as a constructor argument
 _DATA: Path | None = None
 
 
 def _require_windows() -> None:
+    """Exits with a message on other systems (pywin32 is only installed on Windows)."""
     if os.name != "nt":
         raise SystemExit("The service is only available on Windows – use 'run' elsewhere.")
 
 
 def _exe_and_args(data: Path) -> tuple[str, str]:
+    """Program and command line the service is registered with (paths quoted for spaces)."""
     if getattr(sys, "frozen", False):                      # PyInstaller build
         return sys.executable, f'--data "{data}" service-host'
-    base = getattr(sys, "_base_executable", sys.executable)
+    base = getattr(sys, "_base_executable", sys.executable)     # the real python.exe behind the venv launcher
     return base, f'"{ROOT / "service_host.py"}" --data "{data}" service-host'
 
 
 def _service_class():
+    """Builds the pywin32 service class. Inside a function so that importing this module does not need pywin32."""
     import servicemanager
     import win32event
     import win32service
@@ -50,15 +60,17 @@ def _service_class():
 
         def __init__(self, args):
             super().__init__(args)
-            self.stop_event = threading.Event()
+            self.stop_event = threading.Event()                 # what run_until waits on
             self.h_stop = win32event.CreateEvent(None, 0, 0, None)
 
         def SvcStop(self):
+            """Called by the service control manager (in another thread) on stop / shutdown."""
             self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
             self.stop_event.set()
             win32event.SetEvent(self.h_stop)
 
         def SvcDoRun(self):
+            """Runs the server until SvcStop; start, stop and fatal errors go to the Windows event log too."""
             from .__main__ import run_until
             servicemanager.LogMsg(servicemanager.EVENTLOG_INFORMATION_TYPE, servicemanager.PYS_SERVICE_STARTED,
                                   (self._svc_name_, f" – data folder {_DATA}"))
@@ -76,7 +88,10 @@ def _service_class():
 
 
 def host(data: Path) -> int:
-    """Entry point when started by the service control manager."""
+    """Entry point when started by the service control manager (`service-host` command).
+
+    Blocks in StartServiceCtrlDispatcher until the service has stopped.
+    """
     _require_windows()
     global _DATA
     _DATA = data
@@ -89,6 +104,10 @@ def host(data: Path) -> int:
 
 
 def _firewall(add: bool, port: int) -> None:
+    """Removes the inbound rule FIREWALL_RULE and, with `add`, creates it again for `port`/TCP.
+
+    Delete first, so repeated installs never leave duplicate rules (netsh allows several with the same name).
+    """
     subprocess.run(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={FIREWALL_RULE}"],
                    capture_output=True)
     if add:
@@ -99,13 +118,18 @@ def _firewall(add: bool, port: int) -> None:
 
 
 def _firewall_rule_exists() -> bool:
+    """True if the rule created by 'service install --firewall' exists."""
     r = subprocess.run(["netsh", "advfirewall", "firewall", "show", "rule", f"name={FIREWALL_RULE}"],
                        capture_output=True)
     return r.returncode == 0
 
 
 def update_firewall_port(port: int, data: Path | None = None) -> None:
-    """After a port change: move the firewall rule created by 'service install --firewall' (if there is one)."""
+    """After a port change: move the firewall rule created by 'service install --firewall' (if there is one).
+
+    `data` is unused on Windows (the rule is found by its name); it exists for the same signature as
+    service_linux.update_firewall_port.
+    """
     if not _firewall_rule_exists():
         return
     r = subprocess.run(["netsh", "advfirewall", "firewall", "set", "rule", f"name={FIREWALL_RULE}", "new",
@@ -122,14 +146,21 @@ def state() -> str | None:
         import pywintypes
         import win32serviceutil
         code = win32serviceutil.QueryServiceStatus(SERVICE_NAME)[1]
-    except ImportError:
+    except ImportError:                 # pywin32 not installed
         return None
-    except pywintypes.error:
+    except pywintypes.error:            # service does not exist
         return None
     return {1: "stopped", 2: "starting", 3: "stopping", 4: "running"}.get(code, f"state {code}")
 
 
 def manage(action: str, data: Path, user: str | None, password: str | None, firewall: bool) -> int:
+    """`service <action>`: install, remove, start, stop, restart or status. Returns the exit code.
+
+    install: checks the configuration, registers the service (automatic, delayed start, under `user` /
+    `password` or LocalSystem), sets restart-on-failure, restricts the data folder's ACL to Administrators, SYSTEM
+    and the service account, and opens the firewall with `firewall`. remove: stops and deletes the service and the
+    firewall rule; the data folder stays. Most actions need an elevated console (access denied -> hint).
+    """
     _require_windows()
     import pywintypes
     import win32service
@@ -144,11 +175,13 @@ def manage(action: str, data: Path, user: str | None, password: str | None, fire
             if not cfg.cert.exists():
                 raise SystemExit("TLS certificate missing – run 'init' first")
             exe, args = _exe_and_args(data)
+            # delayed start: the network (and DNS for access.txt names) is usually up by then
             win32serviceutil.InstallService(
                 None, SERVICE_NAME, DISPLAY_NAME, startType=win32service.SERVICE_AUTO_START,
                 exeName=exe, exeArgs=args, userName=user, password=password, description=DESCRIPTION,
                 delayedstart=True)
-            # restart automatically after a crash: 10 s, 60 s, then every 5 min
+            # restart automatically after a crash: 10 s, 60 s, then every 5 min (failure counter reset after 1 day);
+            # not available through pywin32, hence sc.exe
             subprocess.run(["sc.exe", "failure", SERVICE_NAME, "reset=", "86400",
                             "actions=", "restart/10000/restart/60000/restart/300000"], capture_output=True)
             restrict_acl(data, user)
@@ -159,8 +192,8 @@ def manage(action: str, data: Path, user: str | None, password: str | None, fire
         elif action == "remove":
             try:
                 win32serviceutil.StopService(SERVICE_NAME)
-                time.sleep(2)
-            except pywintypes.error:
+                time.sleep(2)                                   # give the process time to end
+            except pywintypes.error:                            # not running
                 pass
             win32serviceutil.RemoveService(SERVICE_NAME)
             _firewall(False, 0)
@@ -180,7 +213,7 @@ def manage(action: str, data: Path, user: str | None, password: str | None, fire
             names = {1: "stopped", 2: "starting", 3: "stopping", 4: "running"}
             print(names.get(state, f"state {state}"))
     except pywintypes.error as exc:
-        hint = " – run the console as administrator" if exc.winerror == 5 else ""
+        hint = " – run the console as administrator" if exc.winerror == 5 else ""   # 5 = ERROR_ACCESS_DENIED
         print(f"{action} failed: {exc.strerror} ({exc.winerror}){hint}", file=sys.stderr)
         return 1
     return 0

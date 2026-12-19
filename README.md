@@ -1,11 +1,27 @@
 # MailRouter Executor
 
-A small service for **Windows** (Windows Server and Windows 10/11 workstations) and **Linux** (any distribution with
-systemd) that **runs configured commands when an
-authorised [MailRouter](https://github.com/joerg-hermanns/mailrouter-office365) instance calls it**. MailRouter
-sends the mail along – the complete mail as `.eml` (MIME, with attachments) plus its data as JSON – so a script or
-program on the machine can process it: import it into a ticket or ERP system, save attachments to a file share,
-start a print job …
+A small service for **Windows** (Windows Server and Windows 10/11) and **Linux** (any distribution with systemd) that
+**runs configured commands when an authorised [MailRouter](https://github.com/joerg-hermanns/mailrouter-office365)
+instance calls it**. MailRouter sends the mail along – the complete mail as `.eml` (MIME, with attachments) plus its
+data as JSON – so a script or program on the machine can process it: import it into a ticket or ERP system, save
+attachments to a file share, start a print job …
+
+> Like MailRouter this is a hobby project – use at your own risk, no support; security vulnerabilities please report
+> privately (see [SECURITY.md](SECURITY.md)). The executor starts programs on your machines:
+> configure only commands you would also run by hand, and keep `config.yaml` private.
+
+**Contents:** [How it works](#how-it-works) · [Requirements](#requirements) · [Quick start](#quick-start) ·
+[Installation (Windows)](#installation-windows) · [Installation (Linux)](#installation-linux) ·
+[Running the executor commands](#running-the-executor-commands) ·
+[Adding an executor to MailRouter](#adding-an-executor-to-mailrouter--step-by-step) ·
+[Configuration](#configuration) · [Changing things later](#changing-things-later) ·
+[Monitoring with PRTG](#monitoring-with-prtg) · [Updates, uninstall](#updates-python-certificate-uninstall) ·
+[Troubleshooting](#troubleshooting) · [Security](#security)
+
+**More documentation:** [Commands and scripts](docs/commands-and-scripts.md) (placeholders, `mail.json`, results,
+PowerShell and bash templates) · [Reference](docs/reference.md) (command line, protocol, status codes, tests)
+
+## How it works
 
 ```
 MailRouter (Docker)                                   Windows or Linux machine
@@ -13,30 +29,43 @@ MailRouter (Docker)                                   Windows or Linux machine
            (signed request,      cert pinned           ├─ access.txt          (who may connect at all)
             mail as .eml)                              ├─ HMAC signature      (which MailRouter instance)
                                                        ├─ command allow list  (what it may start)
-                                                       └─ runs the command:  jobs\<date>\<job>\mail.eml / mail.json
+                                                       └─ runs the command:  jobs/<date>/<job>/mail.eml, mail.json
 ```
 
-> Like MailRouter this is a hobby project – use at your own risk, no support; security vulnerabilities please report
-> privately (see [SECURITY.md](SECURITY.md)). The executor starts programs on your machines:
-> configure only commands you would also run by hand, and keep `config.yaml` private.
-
-**Contents:** [Requirements](#requirements) · [Installation (Windows)](#installation-windows) ·
-[Installation (Linux)](#installation-linux) ·
-[Configuration](#configuration) · [Adding an executor to MailRouter](#adding-an-executor-to-mailrouter--step-by-step) ·
-[Changing things later](#changing-things-later) · [Monitoring with PRTG](#monitoring-with-prtg) ·
-[Updates](#updates-python-certificate-uninstall) ·
-[Troubleshooting](#troubleshooting) · [Security](#security) · [Command line](#command-line)
+1. A MailRouter rule with the action **executor** names an executor and a **command name** (e.g. `ticket-import`).
+2. MailRouter sends a signed HTTPS request with the command name, the rule's parameters, the mail data and the `.eml`.
+3. The executor checks the caller's address (`access.txt`), the signature (client id + secret) and whether this
+   client may run the command.
+4. It creates a job folder with `mail.eml` and `mail.json` and starts the command **as defined in its own
+   `config.yaml`** – MailRouter cannot send a command line, only a name.
+5. The exit code goes back to MailRouter: 0 = success, anything else lets the rule fail (the mail goes to the error
+   folder). With `wait: false` the executor answers at once and the command runs in the background.
 
 ## Requirements
 
 | What | Needed |
 |---|---|
-| Windows | Windows Server 2016 or newer, or Windows 10 / 11 (64 bit) |
-| or Linux | a distribution with **systemd**, e.g. Debian 12+, Ubuntu 22.04+, RHEL / Rocky / Alma 9+, SUSE 15 – Python 3.10+ (see [Installation (Linux)](#installation-linux)) |
-| Python | **Python 3.14, 64 bit, installed for all users** (minimum 3.10; developed and tested with 3.14) – see below |
-| Rights | an administrator account (Linux: root / sudo) for the installation |
+| Windows | Windows Server 2016 or newer, or Windows 10 / 11 (64 bit) – Python **3.14, 64 bit, for all users** (minimum 3.10) |
+| or Linux | a distribution with **systemd**, e.g. Debian 12+, Ubuntu 22.04+, RHEL / Rocky / Alma 9+, SUSE 15 – Python 3.10+ |
+| Rights | administrator (Windows) or root / sudo (Linux) for the installation |
 | Network | MailRouter (the Docker host) must reach the machine on the HTTPS port – **443** by default, any other port possible; firewalls between the networks included |
-| Time | the clocks of MailRouter and the machine may differ by at most 5 minutes (normally given by Windows time sync / NTP / systemd-timesyncd / chrony) |
+| Time | the clocks of MailRouter and the machine may differ by at most 5 minutes (Windows time sync / NTP / chrony) |
+| MailRouter | 3.7 or newer (named search-regex groups as parameters: 3.14 or newer) |
+
+## Quick start
+
+| | Windows (PowerShell as administrator) | Linux (as root / sudo) |
+|---|---|---|
+| 1 | install Python 3.14 **for all users** ([details](#1-install-python)) | `apt install python3 python3-venv git` ([other distributions](#1-install-python-and-git)) |
+| 2 | `git clone https://github.com/joerg-hermanns/mailrouter-executor.git "C:\Program Files\MailRouterExecutor"` | `sudo git clone https://github.com/joerg-hermanns/mailrouter-executor.git /opt/mailrouter-executor` |
+| 3 | `cd "C:\Program Files\MailRouterExecutor"; .\install.ps1 -Names host.example.com` | `cd /opt/mailrouter-executor && sudo ./install.sh --name host.example.com` |
+| 4 | define your commands in `C:\ProgramData\MailRouterExecutor\config.yaml` | … in `/var/lib/mailrouter-executor/config.yaml` |
+| 5 | `executor add-client mailrouter-prod`, add MailRouter's address to `access.txt`, `executor service restart` | the same |
+| 6 | in MailRouter: *App-Settings → Executors → + New executor*, paste the block from step 5 | the same |
+
+`executor …` is short for the Python of the installation – see
+[Running the executor commands](#running-the-executor-commands). Step by step with explanations:
+[Adding an executor to MailRouter](#adding-an-executor-to-mailrouter--step-by-step).
 
 ## Installation (Windows)
 
@@ -53,26 +82,18 @@ of many installers) may not be usable by the service.
    - first page: keep **py launcher** selected (the installation script uses it); *Add python.exe to PATH* is optional;
    - second page: tick **Install Python 3.14 for all users** – the target folder changes to
      `C:\Program Files\Python314`.
-3. **Install**. Then check in a new PowerShell:
-
-   ```powershell
-   py -3.14 --version
-   ```
-
-   It should print `Python 3.14.x`.
+3. **Install**. Then check in a new PowerShell: `py -3.14 --version` should print `Python 3.14.x`.
 
 Alternative with winget (as administrator): `winget install --id Python.Python.3.14 --scope machine`.
 
-Several Python versions side by side are fine – `install.ps1 -PythonVersion 3.14` picks the one to use.
-Python 3.15 is not tested yet; stay with 3.14 on servers for now.
+Several Python versions side by side are fine – `install.ps1 -PythonVersion 3.14` picks the one to use (default: the
+newest installed). Python 3.15 is not tested yet; stay with 3.14 on servers for now.
 
 ### 2. Copy the executor to the machine
 
 Put the project into a folder that **only administrators can change** – the service runs this code with its
 rights, so anyone who can change the files could run code as LocalSystem. Recommended:
 `C:\Program Files\MailRouterExecutor`.
-
-With git (as administrator):
 
 ```powershell
 git clone https://github.com/joerg-hermanns/mailrouter-executor.git "C:\Program Files\MailRouterExecutor"
@@ -91,52 +112,37 @@ In a PowerShell **as administrator**:
 
 ```powershell
 cd "C:\Program Files\MailRouterExecutor"
-.\install.ps1 -Names fileserver.example.com -PythonVersion 3.14
+.\install.ps1 -Names fileserver.example.com
 ```
 
 If PowerShell does not allow scripts at all (`running scripts is disabled on this system`), start it like this
-instead: `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Names fileserver.example.com -PythonVersion 3.14`.
+instead: `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Names fileserver.example.com`.
 
 The script
 
 - creates the Python environment `.venv` in the program folder and installs the packages (`cryptography`,
   `pywin32`, `PyYAML`, `requests`),
-- creates the data folder `C:\ProgramData\MailRouterExecutor` with `config.yaml`, `access.txt`, the TLS certificate
-  and an example script, and restricts its permissions to Administrators, SYSTEM and the service account,
-- installs the service **MailRouterExecutor** (automatic start, restart after a crash, events in the Windows event
-  log), opens the port in the Windows firewall and starts the service,
+- creates the data folder `C:\ProgramData\MailRouterExecutor` with `config.yaml`, `access.txt`, the TLS certificate,
+  an example script and the script template; its permissions are restricted to Administrators, SYSTEM, the
+  installing administrator and the service account,
+- installs the service **MailRouterExecutor** (automatic delayed start; restart after a crash after 10 s, 60 s and
+  5 min; events in the Windows event log), opens the port in the Windows firewall and starts the service,
 - prints the TLS fingerprint.
-
-Options:
 
 | Option | Meaning |
 |---|---|
-| `-Names a.example.com,10.0.0.5` | DNS names / IP addresses written into the certificate (informational – MailRouter checks the fingerprint, not the name) |
-| `-Port 8443` | HTTPS port (default **443**; another one e.g. when IIS already uses 443) |
+| `-Names a.example.com,10.0.0.5` | DNS names / IP addresses for the certificate – the host name and `localhost` are always added (informational: MailRouter checks the fingerprint, not the name). Only used when a new certificate is created. |
+| `-Port 8443` | HTTPS port (default **443**; another one e.g. when IIS already uses 443). Without `-Port` an update keeps the configured port. |
 | `-PythonVersion 3.14` | use exactly this Python (default: the newest installed one) |
-| `-User "NT SERVICE\MailRouterExecutor"` | run the service under a virtual account instead of LocalSystem – then give this account the rights your commands need (folders, shares, programs) |
+| `-User "NT SERVICE\MailRouterExecutor"` | run the service under a virtual account instead of LocalSystem – then give this account the rights your commands need (folders, shares, programs). Accounts with a password: `executor service install --user … --password …`. |
 | `-DataDir D:\Executor` | another data folder |
 | `-NoFirewall` / `-NoStart` | no firewall rule / do not start the service yet |
 | `-Uninstall` | remove the service, its firewall rule and `.venv` – see [Uninstall](#updates-python-certificate-uninstall) |
 | `-Uninstall -RemoveData` | … and delete the data folder (`config.yaml`, client secrets, certificate, jobs, log) |
 
 After the installation the executor is running but nobody may use it yet: no MailRouter instance is authorised and
-`access.txt` only allows `127.0.0.1`. That is the next section.
-
-### What is where
-
-| Path | Content |
-|---|---|
-| `C:\Program Files\MailRouterExecutor\` | program, `.venv`, `install.ps1` |
-| `C:\ProgramData\MailRouterExecutor\config.yaml` | port, clients (MailRouter instances with their secrets), commands |
-| `C:\ProgramData\MailRouterExecutor\access.txt` | addresses that may connect |
-| `C:\ProgramData\MailRouterExecutor\tls\` | certificate and private key |
-| `C:\ProgramData\MailRouterExecutor\scripts\` | your scripts (example: `save-mail.ps1`, template: `mail-template.ps1`) |
-| `C:\ProgramData\MailRouterExecutor\jobs\<date>\<job>\` | one folder per call: `mail.eml`, `mail.json`, `stdout.txt`, `stderr.txt`, `result.json` |
-| `C:\ProgramData\MailRouterExecutor\executor.log` | log (start, every call, refused connections, errors) |
-
-All `python -m executor …` commands below are run as administrator in the program folder, as
-`.\.venv\Scripts\python.exe -m executor …`.
+`access.txt` only allows `127.0.0.1`. Continue with
+[Adding an executor to MailRouter](#adding-an-executor-to-mailrouter--step-by-step).
 
 ## Installation (Linux)
 
@@ -175,338 +181,107 @@ sudo ./install.sh --name executor1.example.com
 
 The script
 
-- creates the system user `mailrouter-executor`,
-- creates `.venv` in the program folder and installs the packages (`cryptography`, `PyYAML`, `requests`),
+- creates the system user `mailrouter-executor` (no login shell),
+- creates `.venv` in the program folder and installs the packages (`cryptography`, `PyYAML`, `requests`); behind a
+  TLS-inspecting company proxy pip uses the system's CA certificates,
 - creates the data folder `/var/lib/mailrouter-executor` with `config.yaml`, `access.txt`, the TLS certificate, an
   example script and the script template – owned by the service user, readable only by it and root,
-- installs and enables the systemd unit **mailrouter-executor** (start at boot, restart after a crash), opens the port
-  in **ufw** or **firewalld** if one of them is active, starts the service and prints the TLS fingerprint.
+- installs and enables the systemd unit **mailrouter-executor** (start at boot, restart 10 s after a crash), opens
+  the port in **ufw** or **firewalld** if one of them is active, starts the service and prints the TLS fingerprint.
 
 | Option | Meaning |
 |---|---|
-| `--name a.example.com` | DNS name / IP for the certificate, repeatable (informational – MailRouter checks the fingerprint) |
-| `--port 8443` | HTTPS port (default **443**) |
+| `--name a.example.com` | DNS name / IP for the certificate, repeatable (default: the host name; informational – MailRouter checks the fingerprint) |
+| `--port 8443` | HTTPS port (default **443**; an update without `--port` keeps the configured one) |
 | `--user NAME` | another service account (created if missing) |
 | `--python /usr/bin/python3.12` | use exactly this Python |
 | `--data-dir /srv/executor` | another data folder |
 | `--no-firewall` / `--no-start` | do not open the port / do not start the service yet |
+| `--help` | show the options |
 
-Then continue with [Adding an executor to MailRouter](#adding-an-executor-to-mailrouter--step-by-step) – the commands
-there are the same on Linux, run as `sudo .venv/bin/python -m executor …` in `/opt/mailrouter-executor` (see below).
+**Rights of the commands:** they run as user `mailrouter-executor` – give this user access to the folders your
+scripts use (`sudo chown mailrouter-executor: /srv/invoices` or a group), or run the service under another account
+with `--user NAME`. The service has no terminal: no prompts, `sudo` in scripts only with a `NOPASSWD` rule for
+exactly the command needed.
 
-### What is where (Linux)
+Continue with [Adding an executor to MailRouter](#adding-an-executor-to-mailrouter--step-by-step).
+
+## Running the executor commands
+
+The executor is managed with `python -m executor <command>` – run with the Python of its `.venv`, **as administrator
+/ root, in the program folder**. This documentation writes it short as `executor <command>`:
+
+| | Windows (PowerShell as administrator) | Linux |
+|---|---|---|
+| program folder | `C:\Program Files\MailRouterExecutor` | `/opt/mailrouter-executor` |
+| `executor <command>` | `.\.venv\Scripts\python.exe -m executor <command>` | `sudo .venv/bin/python -m executor <command>` |
+| data folder | `C:\ProgramData\MailRouterExecutor` | `/var/lib/mailrouter-executor` |
+| service | `MailRouterExecutor` (Services, event log *Application*) | `mailrouter-executor` (`systemctl`, `journalctl -u mailrouter-executor`) |
+| script type | PowerShell (`powershell:`), programs (`run:`) | bash (`bash:`), programs (`run:`), `pwsh` |
+
+The most used commands (all of them: [Reference – command line](docs/reference.md#command-line)):
+
+```
+executor check                      # validate config.yaml; shows port, commands, clients, fingerprint, access list
+executor add-client NAME [--commands a,b]   # authorise a MailRouter instance, prints the block for MailRouter
+executor set-port N                 # change the HTTPS port (config.yaml + firewall rule)
+executor monitoring [--new-token|--off]     # monitoring for PRTG
+executor fingerprint                # the certificate's fingerprint
+executor service restart|status|start|stop  # the service (Linux: or systemctl … mailrouter-executor)
+```
+
+**What is where** (in the data folder):
 
 | Path | Content |
 |---|---|
-| `/opt/mailrouter-executor/` | program, `.venv`, `install.sh` |
-| `/var/lib/mailrouter-executor/config.yaml` | port, clients, commands |
-| `/var/lib/mailrouter-executor/access.txt` | addresses that may connect |
-| `/var/lib/mailrouter-executor/tls/` | certificate and private key |
-| `/var/lib/mailrouter-executor/scripts/` | your scripts (example `save-mail.sh`, template `mail-template.sh`) |
-| `/var/lib/mailrouter-executor/jobs/<date>/<job>/` | one folder per call (`mail.eml`, `mail.json`, `stdout.txt`, …) |
-| `/var/lib/mailrouter-executor/executor.log` | log; the same lines also in `journalctl -u mailrouter-executor` |
-| `/etc/systemd/system/mailrouter-executor.service` | the systemd unit (written by `service install`) |
+| `config.yaml` | port, clients (MailRouter instances with their secrets), commands, monitoring |
+| `access.txt` | addresses that may connect |
+| `tls/` | certificate and private key |
+| `scripts/` | your scripts (example `save-mail.ps1` / `.sh`, templates `mail-template.ps1` / `.sh`) |
+| `jobs/<date>/<job>/` | one folder per call: `mail.eml`, `mail.json`, `stdout.txt`, `stderr.txt`, `result.json` |
+| `executor.log` | log: start, every call, refused connections, errors (Linux: also in the journal) |
 
-### Operating the service
+The program folder holds the code, `.venv` and the installer; on Linux the unit is
+`/etc/systemd/system/mailrouter-executor.service`.
 
-```bash
-sudo systemctl status mailrouter-executor        # running? last log lines
-sudo systemctl restart mailrouter-executor       # after changes in config.yaml
-sudo journalctl -u mailrouter-executor -f        # follow the log (start errors, crashes)
-cd /opt/mailrouter-executor
-sudo .venv/bin/python -m executor check          # validate config.yaml, show commands, clients, fingerprint
-sudo .venv/bin/python -m executor add-client mailrouter-prod
-sudo .venv/bin/python -m executor set-port 8443  # also moves the ufw / firewalld rule opened by install.sh
-```
-
-Run the `python -m executor` commands **with sudo**: the data folder belongs to the service user, and files written by
-root – also scripts you add to `scripts/` – are given back to it by every such command (so run `sudo … check`
-after adding a script). Without `--data`, `/var/lib/mailrouter-executor` is used.
-
-**Rights of the commands:** they run as user `mailrouter-executor` – give this user write access to the folders your
-scripts use (`sudo chown mailrouter-executor: /srv/invoices` or a group), or run the service under another account
-with `sudo ./install.sh --user NAME`. The service has no terminal: no prompts, `sudo` in scripts only with a
-`NOPASSWD` rule for exactly the command needed.
-
-## Configuration
-
-`C:\ProgramData\MailRouterExecutor\config.yaml` – changes need `python -m executor service restart`
-(except `access.txt`, which applies within seconds). Check the file before restarting:
-
-```powershell
-.\.venv\Scripts\python.exe -m executor check
-```
-
-`check` validates the file and lists port, commands, clients, the TLS fingerprint and the access list.
-
-### General settings
-
-```yaml
-listen: "::"                 # all addresses, IPv4 and IPv6 ("0.0.0.0" = IPv4 only, "10.0.0.5" = one network card)
-port: 443                    # HTTPS port
-max_body_mb: 50              # largest accepted mail (incl. attachments)
-max_clock_skew_seconds: 300  # allowed time difference to MailRouter
-max_parallel_jobs: 4         # commands running at the same time
-keep_jobs_days: 14           # job folders older than this are deleted
-logging:
-  file: executor.log
-  level: INFO                # DEBUG (very detailed), INFO (normal), WARNING, ERROR, CRITICAL (only serious errors)
-  max_size_mb: 5             # start a new file at this size (0 = never rotate)
-  keep: 5                    # old files kept (executor.log.1 … .5), older ones are deleted
-```
-
-When `executor.log` reaches `max_size_mb`, it is renamed to `executor.log.1` (the previous `.1` becomes `.2`,
-and so on) and a new file is started; the oldest file beyond `keep` is deleted. So the log never takes more
-than about `max_size_mb × (keep + 1)`. Changes apply after `python -m executor service restart`.
-
-### Port
-
-To change the port later:
-
-```powershell
-.\.venv\Scripts\python.exe -m executor set-port 8443
-.\.venv\Scripts\python.exe -m executor service restart
-```
-
-`set-port` changes `config.yaml` (comments are kept) and moves the firewall rule created by the installer. Then
-change the URL of this executor in every MailRouter that uses it: `https://host:8443` (without `:port` = 443).
-
-### Commands
-
-The commands MailRouter may start. MailRouter only sends the **name** – what runs is defined here.
-
-```yaml
-commands:
-  ticket-import:
-    run: ["C:\\Tools\\Ticket\\import.exe", "--file", "{eml}", "--queue", "{param:queue}"]
-    cwd: C:\Tools\Ticket
-    timeout: 120          # seconds; then the process and its children are killed
-    wait: true            # MailRouter waits: exit code ≠ 0 → the rule fails, the mail goes to the error folder
-  archive:
-    powershell: scripts\archive.ps1          # relative to the data folder
-    args: ["-Eml", "{eml}", "-Json", "{json}", "-Sender", "{sender}"]
-    wait: false           # answer at once, run in the background (always counts as success in MailRouter)
-```
-
-On Linux:
-
-```yaml
-commands:
-  invoice-import:
-    bash: scripts/invoice-import.sh          # relative to the data folder; started as  /bin/bash <script> <args>
-    args: ["--queue", "{param:queue}", "--sender", "{sender}"]
-    timeout: 120
-  ticket-import:
-    run: ["/opt/ticket/bin/import", "--file", "{eml}"]
-```
-
-- `run:` is a list – program and arguments – and is started **without a shell**. Write `\\` for a backslash
-  inside `"…"`. `powershell:` is a short form for a PowerShell script (`-NoProfile -ExecutionPolicy Bypass -File`).
-- `bash:` (Linux) starts a bash script, no execute bit needed. The arguments reach the script exactly as they are
-  (`"$1"`, `"$2"` – always quote them in the script); there is no shell in between, so text from the mail cannot run
-  commands. On Linux `powershell:` starts `pwsh` (PowerShell 7) if installed.
-- With `powershell:` every argument is passed in double quotes, and each `"-Name", "{value}"` pair in `args` is
-  bound as `-Name:value`. So a value arrives verbatim even if it contains spaces, quotes, `$`, `;` or looks
-  like a parameter itself (a subject `-Force` or `--`). Declare the script's parameters as `[string]`
-  (`param([string]$Sender)`) so PowerShell does not convert values like `00123`; pass mail values by name,
-  not as positional arguments.
-- Placeholders in the arguments: `{eml}` (path of the mail file) `{json}` (path of `mail.json`) `{job_dir}`
-  `{job_id}` `{client}` `{command}` `{subject}` `{sender}` `{sender_name}` `{rule}` `{mailbox}` `{received}`
-  `{message_id}` `{link}` `{message}` `{param:NAME}` (values from the MailRouter rule, see below).
-- The same values are set as environment variables: `MRX_EML`, `MRX_JSON`, `MRX_SUBJECT`, … `MRX_PARAM_<NAME>`.
-- `mail.json` contains everything: mail data (sender, subject, text, received, link …), the rule parameters and the
-  path of the `.eml`. Scripts are usually easiest with `{json}` / `{eml}` only.
-- Batch files (`.bat`, `.cmd`) and `cmd.exe` may only get `{eml}`, `{json}`, `{job_dir}`, `{job_id}` – `cmd.exe`
-  would interpret characters like `&` or `|` in a subject as commands. Read the values from `mail.json` there,
-  or use PowerShell.
-- The command runs under the service account (LocalSystem or `-User`), without a desktop – no windows, no prompts.
-
-Example script (the included `scripts\save-mail.ps1` works the same way and copies the mail to
-`C:\ProgramData\MailRouterExecutor\inbox`):
-
-```powershell
-param([string]$Eml, [string]$Json)
-$data = Get-Content -Raw -Encoding UTF8 $Json | ConvertFrom-Json
-# $data.mail.subject, $data.mail.sender, $data.mail.body, $data.params.queue …
-Copy-Item $Eml "D:\Mails\$($data.job_id).eml"
-Write-Output "saved mail '$($data.mail.subject)'"     # shows up in MailRouter's result / stdout.txt
-exit 0                                                 # ≠ 0 = error in MailRouter
-```
-
-### PowerShell template with mail functions
-
-`scripts\mail-template.ps1` is a starting point for your own scripts. It reads the mail (the `.eml`,
-including attachments) and the parameters, so you only write your logic at the end. Copy it under a new name –
-the template itself is replaced by every update (`init` / `install.ps1`).
-
-```powershell
-Copy-Item C:\ProgramData\MailRouterExecutor\scripts\mail-template.ps1 C:\ProgramData\MailRouterExecutor\scripts\invoice-import.ps1
-```
-
-```yaml
-commands:
-  invoice-import:
-    powershell: scripts/invoice-import.ps1
-    args: ["-Eml", "{eml}", "-Json", "{json}"]    # optional – all values also arrive as MRX_* variables
-    timeout: 120
-```
-
-What the script offers (each function has examples in the source):
-
-| | |
-|---|---|
-| `$Mail` | the mail: `.From` `.To` `.Cc` `.ReplyTo` (`.Name` / `.Address`), `.Subject`, `.Date`, `.TextBody`, `.HtmlBody`, `.Headers`, `.Attachments` |
-| `$MailParams`, `Get-MailParam` | the `params` of the MailRouter rule (and extra script arguments) |
-| `$Eml` `$Json` `$JobDir` `$Subject` `$Sender` `$Rule` … | all values the executor passes |
-| `Get-MailSender`, `Get-MailRecipient`, `Get-MailSubject`, `Get-MailBody [-Html]`, `Get-MailHeader` | read the mail |
-| `Get-MailAttachment` | attachments, filtered by name / type / size, without inline images, from attached mails |
-| `Save-MailAttachment` | save attachments to a folder (safe file names, rename / overwrite / skip) |
-| `Test-MailContent`, `Find-MailContent` | search subject, body, headers, addresses, attachment names – regex, `-Wildcard` or `-SimpleMatch`; `Find-…` returns what was found (e.g. an order number) |
-| `Test-MailHeader` | check a header (`X-Priority`, `Auto-Submitted`, `List-Id` …) |
-| `Get-SafeFileName`, `Write-Log` | file names from any text; output lines for `stdout.txt` / MailRouter |
-
-Example – save the PDFs of invoices into the folder given by the rule parameter `target`:
-
-```powershell
-if (Test-MailContent 'invoice|rechnung' -In Subject, AttachmentNames) {
-    $files = Get-MailAttachment '*.pdf' -ExcludeInline | Save-MailAttachment (Get-MailParam 'target' 'D:\Invoices')
-    Write-Log "saved: $(($files | ForEach-Object Name) -join ', ')"
-}
-```
-
-Try it by hand with any saved mail – no MailRouter needed:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\invoice-import.ps1 -Eml C:\Temp\test.eml -target D:\Temp\out
-```
-
-Without the `.eml` (rule with `send_eml: false`) `$Mail` holds only what `mail.json` has: sender, subject, text –
-no attachments and headers. The parser handles the usual MIME forms itself (multipart, base64,
-quoted-printable, encoded and RFC 2231 file names, charsets); Outlook's `winmail.dat` (TNEF) is passed on as an
-attachment, not unpacked.
-
-### Bash template with mail functions (Linux)
-
-`scripts/mail-template.sh` is the counterpart of the PowerShell template: it collects the values and offers functions,
-you only write your logic at the end. The mail itself is read by `executor/mailtool.py` (Python standard library –
-MIME, attachments, encodings and file names are handled there, not in bash). Copy it under a new name – the template
-is replaced by every `install.sh` run.
-
-```bash
-sudo cp /var/lib/mailrouter-executor/scripts/mail-template.sh /var/lib/mailrouter-executor/scripts/invoice-import.sh
-```
-
-```yaml
-commands:
-  invoice-import:
-    bash: scripts/invoice-import.sh
-    args: ["--target", "/srv/invoices"]     # optional – extra parameters for mail_param
-    timeout: 120
-```
-
-| | |
-|---|---|
-| `$EML` `$JSON` `$JOB_DIR` `$SUBJECT` `$SENDER` `$RULE` … | all values the executor passes |
-| `mail_param NAME DEFAULT` | `params` of the MailRouter rule or `--NAME VALUE` of the script call |
-| `mail_subject`, `mail_sender [--address]`, `mail_recipients [--type to\|cc\|bcc] [--address]`, `mail_date`, `mail_body [--html]`, `mail_header NAME`, `mail_headers [GLOB]` | read the mail |
-| `mail_attachments` | one line per attachment: name, type, size, inline – filters `--name '*.pdf'`, `--type 'image/*'`, `--exclude-inline`, `--embedded`, `--min-size` |
-| `mail_save_attachments DIR` | save attachments (same filters, safe file names, `--if-exists rename\|overwrite\|skip`), prints the saved files |
-| `mail_test PATTERN` | exit code 0 if found – regex, `--wildcard` or `--fixed`, `--in subject,body,headers,from,recipients,attachment-names,…`, `--all` |
-| `mail_find PATTERN [--group NAME] [--first]` | prints what was found, e.g. an order number |
-| `safe_filename`, `log_info` / `log_warn` / `log_error` | file names from any text; output lines for `stdout.txt` / MailRouter |
-
-Example – save the PDFs of invoices:
-
-```bash
-if mail_test 'invoice|rechnung' --in subject,attachment-names; then
-    mapfile -t files < <(mail_save_attachments "$(mail_param target /srv/invoices)" --name '*.pdf' --exclude-inline)
-    log_info "saved: ${files[*]}"
-fi
-```
-
-Try it by hand with any saved mail (as the service user, so the rights are the same):
-
-```bash
-sudo -u mailrouter-executor bash /var/lib/mailrouter-executor/scripts/invoice-import.sh --eml /tmp/test.eml --target /tmp/out
-```
-
-`mailtool.py` can also be used directly from any other language: `python3 executor/mailtool.py --eml mail.eml
-attachments` (`--help` lists everything).
-
-### Clients (MailRouter instances)
-
-Every MailRouter instance that may call this executor is a *client* with its own id and secret:
-
-```powershell
-.\.venv\Scripts\python.exe -m executor add-client mailrouter-prod                          # may run all commands
-.\.venv\Scripts\python.exe -m executor add-client mailrouter-test --commands save-mail     # only these commands
-.\.venv\Scripts\python.exe -m executor service restart
-```
-
-`add-client` writes the client into `config.yaml` and prints the block MailRouter needs (url, client id, secret,
-fingerprint) – keep it for the next section; the secret is not shown again (it stays readable in `config.yaml`).
-
-```yaml
-clients:
-  mailrouter-prod:
-    secret: "…"                 # 256 bit, random
-    commands: ["*"]             # or a list of command names
-    allow_inline: false         # true = this client may send its own command line instead of a name (not recommended)
-```
-
-### Access list (`access.txt`)
-
-Only addresses listed here may connect at all – everything else is disconnected before TLS. Same format as
-MailRouter's access list; changes apply within a few seconds, no restart:
-
-```
-enabled: yes
-203.0.113.10              # MailRouter server (its outgoing address as seen by this machine)
-mailrouter.example.com    # or its DNS name – resolved regularly, dynamic addresses work
-10.20.0.0/16              # or a whole network
-```
-
-Behind NAT the executor sees the address MailRouter's connections come *from* – if unsure, look for
-“refused (not in access.txt)” in `executor.log`, it names the address.
+On Linux the data folder belongs to the service user. `init`, `add-client`, `set-port`, `check` and `monitoring`
+give it back to that user – so after adding a script as root run `sudo … check`, otherwise the service cannot read it.
 
 ## Adding an executor to MailRouter – step by step
 
-Example: a new executor on `fileserver.example.com`, MailRouter (3.7 or newer) runs in Docker; its connections
-arrive from `203.0.113.10`.
+Example: a new executor on `fileserver.example.com`; MailRouter runs in Docker and its connections arrive from
+`203.0.113.10`.
 
-**On the Windows machine** (PowerShell as administrator, in `C:\Program Files\MailRouterExecutor`):
+**On the executor machine** (as administrator / root, in the program folder):
 
-1. Install Python and the executor as described under [Installation (Windows)](#installation-windows).
-   (On Linux the steps are the same: install with [`install.sh`](#installation-linux), run the commands as
-   `sudo .venv/bin/python -m executor …` in `/opt/mailrouter-executor`, files in `/var/lib/mailrouter-executor`.)
-2. Define the command(s) in `C:\ProgramData\MailRouterExecutor\config.yaml` under `commands:`, e.g.
-   `ticket-import`, and check with `.\.venv\Scripts\python.exe -m executor check`.
+1. Install it as described under [Installation (Windows)](#installation-windows) or
+   [Installation (Linux)](#installation-linux).
+2. Define the command(s) in `config.yaml` under `commands:`, e.g. `ticket-import`
+   (see [Commands](#commands) and [Commands and scripts](docs/commands-and-scripts.md)), then `executor check`.
 3. Authorise the MailRouter instance and copy the printed block:
-   `.\.venv\Scripts\python.exe -m executor add-client mailrouter-prod --commands ticket-import`
-4. Add `203.0.113.10` (or MailRouter's DNS name) to `C:\ProgramData\MailRouterExecutor\access.txt`.
-5. `.\.venv\Scripts\python.exe -m executor service restart`
+   `executor add-client mailrouter-prod --commands ticket-import`
+4. Add `203.0.113.10` (or MailRouter's DNS name) to `access.txt`.
+5. `executor service restart`
 
 **In MailRouter** (web UI, as administrator):
 
 6. **App-Settings → Executors → + New executor**. Paste the block from step 3 into *Fill in from add-client* –
    name, URL, client id, secret and fingerprint are filled in. Adjust the **name** if you like (e.g. `fileserver`):
    rules choose the executor by it. With another port the URL is `https://fileserver.example.com:8443`.
+   *Timeout* (default 120 s) is how long MailRouter waits for a command – keep it above the command's `timeout:`.
 7. **Test connection** – checks the network path, TLS and fingerprint, `access.txt`, client id / secret and the
-   clocks, and lists the commands this MailRouter may run. **Save** – applies at once, no restart.
-   Every further executor is another *+ New executor*.
+   clocks, and lists the commands this MailRouter may run. *Run test command* runs a command with a test mail.
+   **Save** – applies at once, no restart. Every further executor is another *+ New executor*.
 8. In a rule choose the action **executor**, *Executor* `fileserver` and *Executor command* `ticket-import`.
-   Values for `{param:NAME}` go into the rule's Extra JSON; MailRouter placeholders are filled in:
-
-   ```json
-   {"params": {"queue": "{searchregex1}"}}
-   ```
-
-   Named groups of the rule's *search regex* (MailRouter 3.14.0 or later) arrive without Extra JSON: `(?P<pid>…)`
-   becomes `{param:regex-pid}` (environment variable `MRX_PARAM_REGEX_PID`), e.g.
-   `run: ["powershell.exe", "-File", "C:\\Scripts\\event.ps1", "-ProcessId", "{param:regex-pid}"]`.
-   `{"send_eml": false}` sends only the mail data without the `.eml` file.
-9. Send a test mail. The result (`exit 0 (job …)` or the error) is in MailRouter's processed mails / log; on the
-   executor in `executor.log` and the job folder.
+   - *Message*: an optional text for the command (`{message}` / `MRX_MESSAGE`), MailRouter placeholders allowed.
+   - *Ignore executor errors*: the rule continues even if the command fails.
+   - Values for `{param:NAME}` go into the rule's Extra JSON; MailRouter placeholders are filled in:
+     `{"params": {"queue": "support", "customer": "{regex-customer}"}}`.
+   - Named groups of the rule's *search regex* arrive without Extra JSON: `(?P<pid>\d+)` becomes
+     `{param:regex-pid}` (`MRX_PARAM_REGEX_PID`).
+   - `{"send_eml": false}` in Extra JSON sends only the mail data without the `.eml` file.
+9. Send a test mail. The result (`… exit 0 (job …)` or the error) is in MailRouter's processed mails / log; on the
+   executor in `executor.log` and the job folder. MailRouter shows the command's output only when it fails.
 
 <details><summary>Alternative: in MailRouter's <code>config.yaml</code> instead of the web UI</summary>
 
@@ -521,13 +296,117 @@ executors:
     client_id: mailrouter-prod
     secret: ${EXECUTOR_FILESERVER_SECRET}
     fingerprint: "12:73:78:54:…:0E:78"
-    timeout: 120                             # seconds MailRouter waits for a command (default 120)
+    timeout: 120                             # seconds MailRouter waits for a command (5 – 3600, default 120)
 ```
 
 Entries from `config.yaml` are shown read-only on the Executors page; a web entry with the same name replaces one.
 </details>
 
 One executor can serve several MailRouter instances (one client each); one MailRouter can use several executors.
+
+## Configuration
+
+`config.yaml` in the data folder. Changes need `executor service restart` – except `access.txt`, which applies within
+seconds. Check the file before restarting with `executor check`.
+
+### General settings
+
+```yaml
+listen: "::"                 # all addresses, IPv4 and IPv6 ("0.0.0.0" = IPv4 only, "10.0.0.5" = one network card)
+port: 443                    # HTTPS port – change it with "executor set-port N"
+max_body_mb: 50              # largest request – the mail is base64 inside it, so 50 MB ≈ 37 MB mail with attachments
+max_clock_skew_seconds: 300  # allowed time difference to MailRouter
+max_parallel_jobs: 4         # commands running at the same time; further requests wait for a free slot
+keep_jobs_days: 14           # job folders older than this are deleted (checked hourly at a job start; 0 = keep)
+logging:
+  file: executor.log         # empty = no log file (console / journal only)
+  level: INFO                # DEBUG (very detailed), INFO (normal), WARNING, ERROR, CRITICAL (only serious errors)
+  max_size_mb: 5             # start a new file at this size (0 = never rotate)
+  keep: 5                    # old files kept (executor.log.1 … .5), older ones are deleted
+```
+
+When `executor.log` reaches `max_size_mb`, it is renamed to `executor.log.1` (the previous `.1` becomes `.2`, and so
+on) and a new file is started; the oldest file beyond `keep` is deleted – the log never takes more than about
+`max_size_mb × (keep + 1)`. Any value may use `${NAME}` for an environment variable of the service. All limits:
+[Reference – configuration details](docs/reference.md#configuration-details).
+
+**Port:** `executor set-port 8443` changes `config.yaml` (comments are kept) and moves the firewall rule created by
+the installer; then `executor service restart` and change the URL in every MailRouter that uses this executor
+(`https://host:8443`; without `:port` = 443).
+
+### Commands
+
+The commands MailRouter may start. MailRouter only sends the **name** – what runs is defined here:
+
+```yaml
+commands:
+  ticket-import:                                     # a program, started without a shell
+    run: ["C:\\Tools\\Ticket\\import.exe", "--file", "{eml}", "--queue", "{param:queue}"]
+    cwd: C:\Tools\Ticket
+    timeout: 120          # seconds (default 300); then the process and everything it started is killed
+  archive:                                           # a PowerShell script (relative to the data folder)
+    powershell: scripts/archive.ps1
+    args: ["-Eml", "{eml}", "-Json", "{json}", "-Sender", "{sender}"]
+    wait: false           # answer at once, run in the background (always counts as success in MailRouter)
+  invoice-import:                                    # a bash script (Linux)
+    bash: scripts/invoice-import.sh
+    args: ["--queue", "{param:queue}", "--sender", "{sender}"]
+```
+
+- **Placeholders** such as `{eml}` (the mail file), `{json}` (`mail.json` with all data), `{subject}`, `{sender}`,
+  `{message}` or `{param:NAME}` (a rule parameter) are filled in; the same values arrive as environment variables
+  `MRX_EML`, `MRX_JSON`, `MRX_SUBJECT`, … `MRX_PARAM_<NAME>`.
+- **No shell:** arguments reach the program exactly as they are – text from a mail cannot run commands. With
+  `powershell:` declare the parameters as `[string]` and pass mail values as `"-Name", "{value}"` pairs.
+  Batch files (`.bat`, `.cmd`) may only get paths, not mail text.
+- **Timeouts:** MailRouter waits at most its executor *timeout* (default 120 s) for a command – keep `timeout:`
+  below it or raise MailRouter's, or use `wait: false` for long jobs.
+- **Service account:** commands run without a desktop, under the service account – give it the rights they need.
+
+Everything about commands – all keys and placeholders, `mail.json`, exit codes and what MailRouter shows, the
+**PowerShell and bash templates with mail functions** (attachments, search, headers) and testing by hand – is in
+**[Commands and scripts](docs/commands-and-scripts.md)**.
+
+### Clients (MailRouter instances)
+
+Every MailRouter instance that may call this executor is a *client* with its own id and secret:
+
+```
+executor add-client mailrouter-prod                          # may run all commands
+executor add-client mailrouter-test --commands save-mail     # only these commands
+executor service restart
+```
+
+`add-client` writes the client into `config.yaml` and prints the block MailRouter needs (url, client id, secret,
+fingerprint). The secret is not printed again, but stays readable in `config.yaml`.
+
+```yaml
+clients:
+  mailrouter-prod:
+    secret: "…"                 # 256 bit, random
+    commands: ["*"]             # or a list of command names
+    allow_inline: false         # true = this client may send its own command line instead of a name (not recommended)
+```
+
+`allow_inline` is for MailRouter's *inline* rule option (only MailRouter administrators may set it). Leave it off
+unless you need it: it lets that MailRouter run any command line on this machine.
+
+### Access list (`access.txt`)
+
+Only addresses listed here may connect at all – everything else is disconnected before TLS. Same format as
+MailRouter's access list; changes apply within a few seconds, no restart:
+
+```
+enabled: yes
+203.0.113.10              # MailRouter server (its outgoing address as seen by this machine)
+mailrouter.example.com    # or its DNS name – re-resolved every 60 s, dynamic addresses work
+10.20.0.0/16              # or a whole network
+```
+
+A new installation allows only `127.0.0.1`. An empty list or `enabled: no` allows **everybody** – keep at least one
+entry. Invalid lines are skipped (and logged); if a DNS name cannot be resolved, its last addresses are kept for up to
+an hour. Behind NAT the executor sees the address MailRouter's connections come *from* – if unsure, look for
+“refused (not in access.txt)” in `executor.log`, it names the address.
 
 ## Changing things later
 
@@ -541,35 +420,31 @@ One executor can serve several MailRouter instances (one client each); one MailR
 | allowed addresses | edit `access.txt` | no | – |
 | port | `set-port N` | yes | change the URL (`https://host:N`) |
 | monitoring with PRTG on / new token / off | `monitoring --new-token` / `--off` | yes | – (URL in the PRTG sensor) |
-| service account | `.\install.ps1 -User "…"` again | (done by the script) | – |
+| service account | run the installer again with `-User` / `--user` (and the other options you used) | (done by the script) | – |
 | longer-running command | `timeout:` of the command | yes | raise the executor's *timeout* there too |
-
-`python -m executor service restart` restarts the service; `service status` shows whether it runs.
 
 ## Monitoring with PRTG
 
 The executor delivers its state in the PRTG JSON format – the same as MailRouter (*Settings → Monitoring → PRTG
 fetches the data*). PRTG fetches it with the sensor **HTTP Data Advanced**.
 
-1. Switch it on – this creates a token in `config.yaml` and prints the URL:
-
-   ```powershell
-   .\.venv\Scripts\python.exe -m executor monitoring --new-token        # Linux: sudo .venv/bin/python -m executor …
-   ```
+1. Switch it on – this creates a token in `config.yaml` and prints the URL, e.g.
+   `https://fileserver.example.com/api/prtg?token=…`:
 
    ```
-   https://fileserver.example.com/api/prtg?token=…
+   executor monitoring --new-token
    ```
 
 2. Add the address of the **PRTG probe** to `access.txt` (it is checked before everything else, like for MailRouter)
-   and restart the service.
+   and restart the service (needed for the new token).
 3. In PRTG add a sensor **HTTP Data Advanced** to the device with this URL (`&format=xml` for XML; the token can also
    be sent as header `X-Executor-Token`). The certificate is self-signed: the token is only safe over HTTPS, so keep
    the `https://`. Interval: 60 s or more.
 
-`python -m executor monitoring` shows whether it is on, the URL and what the sensor would show right now;
-`--new-token` replaces the token (enter the new URL in PRTG), `--off` switches it off (then `/api/prtg` answers 403).
-Wrong tokens count like wrong signatures: after 10 within 10 minutes the address is blocked for 15 minutes.
+`executor monitoring` shows whether it is on, the URL and what the sensor would show right now (the job figures;
+refused requests and logged lines are only counted by the running service, see `/api/health`). `--new-token`
+replaces the token (enter the new URL in PRTG), `--off` switches it off (then `/api/prtg` answers 403); both need a
+restart. Wrong tokens count like wrong signatures: after 10 within 10 minutes the address is blocked for 15 minutes.
 
 **Channels:**
 
@@ -580,7 +455,7 @@ Wrong tokens count like wrong signatures: after 10 within 10 minutes the address
 | Jobs 24h · Jobs OK 24h | commands run in the last 24 hours, of them with exit code 0 | |
 | Jobs failed / timed out / not started 24h | exit code ≠ 0 · killed after `timeout:` · program could not be started | warning > 0 |
 | Jobs running · Max parallel jobs | running now (incl. `wait: false` jobs) · `max_parallel_jobs` | |
-| Average job duration 24h · Longest job 24h · Last job age | seconds | |
+| Average job duration 24h · Longest job 24h · Last job age | seconds (Last job age `-1` = no job in 24 h) | |
 | Requests with wrong signature 24h | wrong secret / client id / clock, or wrong monitoring token | warning > 0 |
 | Commands refused 24h | unknown command, command not allowed for the client, inline not allowed | warning > 0 |
 | Connections refused by access list 24h | addresses not in `access.txt` (scanners, a forgotten MailRouter) | |
@@ -588,112 +463,118 @@ Wrong tokens count like wrong signatures: after 10 within 10 minutes the address
 | Errors logged 24h · Warnings logged 24h | lines in `executor.log` | errors: warning > 0 |
 | Clients · Commands | configured | no client: warning |
 | Access list active | 1 = `access.txt` is on | 0: warning |
-| Certificate days left | until the TLS certificate expires | warning below `warn_cert_days` (30), error at 0 |
+| Certificate days left | until the TLS certificate expires | warning below `warn_cert_days` (30); expired: Health = error |
 | Free disk space | MB free on the disk of the data folder | warning below `warn_free_disk_mb` (1024), error below 100 |
 | Job folder size | MB in `jobs` (kept `keep_jobs_days`) | |
 
-The sensor message is only the state (`0`, `1` or `2`). What is wrong shows `python -m executor monitoring` on the
-machine and `/api/health` (`problems`, `warnings`), e.g.
+The sensor message is only the state (`0`, `1` or `2`). What is wrong is shown by `executor monitoring` on the
+machine and by `/api/health` (`problems`, `warnings`), e.g.
 `Warning: 2 job(s) not OK in 24 h (1 failed, 1 timed out: 1× invoice-import, 1× ticket-import)` – the channels show
 it too.
+
 Job figures come from the job folders, so they are right after a restart too; refused requests and logged lines are
 counted by the running service since its start. A failed job keeps the sensor yellow for 24 hours – acknowledge it in
 PRTG or change the channel limits there (PRTG takes the limits over when it creates a channel, later changes only in
-PRTG). If the service is stopped, PRTG cannot connect and shows the sensor as down by itself.
+PRTG). If the service is stopped, PRTG cannot connect and shows the sensor as down by itself. Answers are cached for
+25 seconds.
 
 The thresholds in `config.yaml`:
 
 ```yaml
 monitoring:
-  token: "…"                 # python -m executor monitoring --new-token   (empty = off)
+  token: "…"                 # executor monitoring --new-token   (empty = off)
   warn_free_disk_mb: 1024
   warn_cert_days: 30
 ```
 
-For other tools there is `/api/health?token=…`: plain JSON with `status` (`ok` / `warning` / `error`), `problems`,
-`warnings` and all figures, HTTP 503 on error (e.g. Uptime Kuma).
+For other tools (e.g. Uptime Kuma) there is `/api/health?token=…`: plain JSON with `status` (`ok` / `warning` /
+`error`), `problems`, `warnings` and all figures, HTTP 503 on error.
 
 ## Updates, Python, certificate, uninstall
 
-**Update the executor** – fetch the new version (`git pull` in the program folder, or unpack the new ZIP over it and
-run `Unblock-File` again), then run `.\install.ps1 -PythonVersion 3.14` again. It keeps `config.yaml`,
-`access.txt`, the certificate and the jobs, updates the packages and reinstalls the service.
+**Update the executor** – fetch the new version and run the installer again **with the options of the first
+installation** (`-User` / `-DataDir` / `-NoFirewall`, Linux `--user` / `--data-dir` / `--no-firewall`). Without them it
+uses the defaults again – e.g. LocalSystem instead of your service account, or a new empty data folder. The installer
+keeps `config.yaml`, `access.txt`, the certificate, your scripts and the jobs, updates the packages, the templates and
+the service, and restarts it.
 
-**Update Python** – bugfix releases (3.14.7 → 3.14.8): just install them, nothing else to do. New version
+```powershell
+cd "C:\Program Files\MailRouterExecutor"
+git pull                          # or unpack the new ZIP over it and run Unblock-File again
+.\install.ps1                     # + your options, e.g. -User "NT SERVICE\MailRouterExecutor"
+```
+
+```bash
+cd /opt/mailrouter-executor && sudo git pull && sudo ./install.sh     # + your options
+```
+
+**Update Python** – bugfix releases (3.14.7 → 3.14.8): just install them, nothing else to do. New version on Windows
 (3.14 → 3.15): install it for all users, then `.\install.ps1 -PythonVersion 3.15` – the script notices that `.venv`
-belongs to the old version and creates it again. Uninstall the old Python only afterwards.
+belongs to the old version and creates it again; uninstall the old Python only afterwards. On Linux just run
+`install.sh` again after the distribution's Python was upgraded.
 
 **Renew the certificate** (valid 10 years; e.g. after the key may have leaked): stop the service, delete
-`C:\ProgramData\MailRouterExecutor\tls\executor.crt` and `executor.key`, run
-`.\.venv\Scripts\python.exe -m executor init` (creates a new certificate, keeps everything else and prints the new
-fingerprint), start the service and enter the new fingerprint in every MailRouter that uses this executor
-(*Edit* → fingerprint, or *Read from server*). Do **not** use `init --force` for this – it also replaces
-`config.yaml`.
+`tls/executor.crt` and `tls/executor.key` in the data folder, run `executor init` (creates a new certificate, keeps
+everything else and prints the new fingerprint), start the service and enter the new fingerprint in every MailRouter
+that uses this executor (*Edit* → fingerprint, or *Read from server*). Do **not** use `init --force` for this – it
+also replaces `config.yaml`.
 
-**Uninstall** – in a PowerShell as administrator, in the program folder:
+**Uninstall on Windows** – in a PowerShell as administrator, in the program folder:
 
 ```powershell
 cd "C:\Program Files\MailRouterExecutor"
 .\install.ps1 -Uninstall                 # stops and removes the service, the firewall rule and .venv
-.\install.ps1 -Uninstall -RemoveData     # ... and deletes C:\ProgramData\MailRouterExecutor as well
+.\install.ps1 -Uninstall -RemoveData     # ... and deletes the data folder as well
 ```
 
-Without `-RemoveData` the data folder stays (clients, secrets, certificate, jobs) – a new installation uses it again,
-MailRouter then needs no new fingerprint. Afterwards delete the program folder
-(`cd \; Remove-Item -Recurse -Force "C:\Program Files\MailRouterExecutor"`) and the executor in MailRouter
-(*App-Settings → Executors*). Without the script: `.\.venv\Scripts\python.exe -m executor service remove` removes the
-service and the firewall rule.
+Add `-DataDir` if you installed with another data folder. Without `-RemoveData` the data folder stays (clients,
+secrets, certificate, jobs) – a new installation uses it again, MailRouter then needs no new fingerprint. Afterwards
+delete the program folder (`cd \; Remove-Item -Recurse -Force "C:\Program Files\MailRouterExecutor"`) and the executor
+in MailRouter (*App-Settings → Executors*).
 
-**On Linux:**
+**Uninstall on Linux** (`install.sh` has no uninstall option):
 
-- *Update:* `cd /opt/mailrouter-executor && sudo git pull && sudo ./install.sh` – keeps `config.yaml`, `access.txt`,
-  the certificate and your scripts, updates packages, unit and templates, restarts the service. After an upgrade of
-  the distribution's Python (e.g. 3.12 → 3.13) just run `install.sh` again: it recreates `.venv`.
-- *Renew the certificate:* `sudo systemctl stop mailrouter-executor`, delete `tls/executor.crt` and `tls/executor.key`
-  in the data folder, `sudo .venv/bin/python -m executor init`, start the service, enter the new fingerprint in MailRouter.
-- *Uninstall:*
-
-  ```bash
-  cd /opt/mailrouter-executor
-  sudo .venv/bin/python -m executor service remove      # stops, disables and removes the unit, closes the port
-  sudo userdel mailrouter-executor
-  sudo rm -rf /opt/mailrouter-executor /var/lib/mailrouter-executor    # program; data incl. secrets and jobs
-  ```
+```bash
+cd /opt/mailrouter-executor
+sudo .venv/bin/python -m executor service remove      # stops, disables and removes the unit, closes the port
+sudo userdel mailrouter-executor
+sudo rm -rf /opt/mailrouter-executor /var/lib/mailrouter-executor    # program; data incl. secrets and jobs
+```
 
 ## Troubleshooting
 
 The error appears with the mail in MailRouter (error folder, processed mails, log). On the executor see
-`C:\ProgramData\MailRouterExecutor\executor.log` and the Windows event log
-(*Windows Logs → Application*: start, stop, crashes of the service).
+`executor.log` in the data folder, plus the Windows event log (*Windows Logs → Application*: start, stop, crashes)
+or `sudo journalctl -u mailrouter-executor`.
 
 | Message in MailRouter | Cause |
 |---|---|
 | `not reachable` / connection refused or reset | port / firewall / routing, the service is not running, or MailRouter's address is missing in `access.txt` (`executor.log`: “refused (not in access.txt)” with the address) |
 | `TLS check failed` | fingerprint in MailRouter wrong, or the certificate was renewed |
-| `not authorised` | client id / secret do not match, the service was not restarted after `add-client`, or the clocks differ by more than 5 minutes (`executor.log` names the reason) |
-| `answered 403` / `404` | the client may not run this command / the command does not exist on the executor |
-| `exit code N` | the command itself failed – `stderr` is in the message and in the job folder |
-| `timeout` | the command ran longer than its `timeout:` |
+| `not authorised` | client id / secret do not match, the service was not restarted after `add-client`, the clocks differ by more than 5 minutes (`executor.log` names the reason), or the address is blocked after 10 failed attempts (wait 15 minutes or restart the service) |
+| `answered 403` / `404` | the client may not run this command / the command does not exist on the executor (restarted after editing `config.yaml`?) |
+| `answered 413` | the mail is larger than `max_body_mb` allows (base64: 50 MB ≈ 37 MB mail) |
+| `answered 400` | invalid request, e.g. a parameter name with characters other than letters, digits, `.` `_` `-` |
+| `exit code N` | the command itself failed – the end of its `stderr` is in the message, everything in the job folder |
+| `timeout` | the command ran longer than its `timeout:` – or longer than MailRouter's executor timeout (then it may still be running) |
 
 | On the executor | Cause |
 |---|---|
-| service does not start | `executor.log` / event log; often: port already in use (another program on 443 → `set-port`), `config.yaml` invalid (`check`), Python removed or installed for one user only (→ install for all users, run `install.ps1` again) |
+| service does not start | `executor.log` / event log / journal; often: port already in use (another program on 443 → `set-port`), `config.yaml` invalid (`check`), Python removed or installed for one user only (Windows: install for all users, run `install.ps1` again) |
 | `install.ps1` cannot be run | ZIP not unblocked (`Unblock-File`) or execution policy (`powershell -ExecutionPolicy Bypass -File .\install.ps1`) |
-| command works by hand but not from the service | it runs as LocalSystem / the service account: other user profile, no mapped drives (use `\\server\share`), no desktop; give the account the rights or use `-User` |
-
-| On Linux | Cause |
-|---|---|
-| service does not start | `sudo journalctl -u mailrouter-executor -n 50`; often: port in use (`sudo ss -ltnp 'sport = :443'` → `set-port`), `config.yaml` invalid (`check`) |
+| command works by hand but not from the service | it runs as the service account: other user profile, no mapped drives (use `\\server\share`), no desktop; give the account the rights or use another account (`-User` / `--user`) |
+| Linux: `Permission denied` in a command | the command runs as user `mailrouter-executor`: give it rights to the folder / program, or `install.sh --user NAME`; scripts added as root: `sudo … check` |
+| Linux: port in use | `sudo ss -ltnp 'sport = :443'` → `set-port` |
 | `install.sh`: Python 3.10 or newer not found / module 'venv' missing | install it (see [Installation (Linux)](#installation-linux)), on Debian / Ubuntu `python3-venv` |
 | `install.sh`: pip `CERTIFICATE_VERIFY_FAILED` | a company proxy breaks up HTTPS: add its root CA to the system (`/usr/local/share/ca-certificates/` + `update-ca-certificates`, RHEL: `/etc/pki/ca-trust/source/anchors/` + `update-ca-trust`) – `install.sh` makes pip use the system CAs |
-| `Permission denied` in a command | the command runs as user `mailrouter-executor`: give it rights to the folder / program, or `install.sh --user NAME` |
 | `pwsh: not found` | `powershell:` on Linux needs PowerShell 7 – or use `bash:` |
-| connection refused although the service runs | firewall: `sudo ufw status` / `sudo firewall-cmd --list-ports`; another firewall (cloud security group, nftables) must be opened by hand |
+| connection refused although the service runs | firewall: Windows rule “MailRouter Executor (HTTPS)”, `sudo ufw status` / `sudo firewall-cmd --list-ports`; other firewalls (cloud security group, nftables) must be opened by hand |
 
-Test the connection from any Windows machine with the project (shows the commands this client may run):
+Test the connection from any machine with this project, Windows or Linux (without `--command`: shows the commands
+this client may run):
 
-```powershell
-.\.venv\Scripts\python.exe -m executor test --url https://fileserver.example.com --client mailrouter-prod --secret … --fingerprint …
+```
+executor test --url https://fileserver.example.com --client mailrouter-prod --secret … --fingerprint … [--command NAME]
 ```
 
 ## Security
@@ -710,49 +591,8 @@ All of the following must pass for a command to run:
 | **Brute-force block** | 10 failed authentications within 10 minutes block the address for 15 minutes. |
 | **Monitoring is read-only** | `/api/prtg` and `/api/health` (GET, off by default) only report figures – no mail text, no command lines – and need the monitoring token; a wrong token counts as failed authentication. The token is never written to the log. |
 | **Command allow list** | MailRouter only sends a *command name*; the command line is defined here. Per client you can restrict the allowed commands. Own command lines (`inline`) only with `allow_inline: true` for that client. |
-| **No shell** | Programs are started with an argument list, never through `cmd.exe`, so text from a mail (`{subject}` …) cannot inject commands. Batch files only get paths, not mail text – such a config is refused. |
-| **Protected folders** | The data folder (secrets, TLS key) is restricted to Administrators, SYSTEM and the service account; the program folder belongs in `C:\Program Files` (only administrators can change it). |
+| **No shell** | Programs are started with an argument list, never through a shell, so text from a mail (`{subject}` …) cannot inject commands. Batch files only get paths, not mail text – such a config is refused. |
+| **Limits** | at most `max_body_mb` per request (default 50 MB), a `timeout:` per command (the whole process tree is killed), at most `max_parallel_jobs` commands at the same time |
+| **Protected folders** | Windows: the data folder (secrets, TLS key) is restricted to Administrators, SYSTEM, the installing administrator and the service account; the program folder belongs in `C:\Program Files`. Linux: the data folder belongs to the service user (mode 700, files 600, `UMask=0077`); the program folder in `/opt` belongs to root; the service runs unprivileged with only `CAP_NET_BIND_SERVICE`. |
 
-Size limit (default 50 MB per request), timeout per command (the whole process tree is killed), at most
-`max_parallel_jobs` commands at the same time.
-
-## Command line
-
-```powershell
-python -m executor init [--name HOST …] [--port N]   # data folder, config, access list, certificate (keeps existing files)
-python -m executor add-client NAME [--commands a,b]  # authorise a MailRouter instance
-python -m executor check                             # validate config.yaml, show commands, clients, fingerprint, access list
-python -m executor fingerprint                       # SHA-256 fingerprint of the certificate
-python -m executor set-port N                        # change the HTTPS port (config.yaml + firewall rule)
-python -m executor monitoring [--new-token|--off]    # monitoring for PRTG: token, URL, current figures
-python -m executor run                               # in the foreground for tests (Ctrl+C stops) – stop the service first
-python -m executor test --url https://host --client NAME --secret … --fingerprint … [--command NAME --param k=v]
-python -m executor service install|remove|start|stop|restart|status
-```
-
-`--data <folder>` (or the environment variable `MRX_DATA`) selects another data folder. On Linux run the commands as
-`sudo .venv/bin/python -m executor …` in the program folder; `service install|remove|…` manages the systemd unit
-there (`--user`, `--firewall` for ufw / firewalld).
-
-## Protocol
-
-`POST /v1/ping` (connection test) and `POST /v1/execute`, JSON body
-`{"command": "name", "params": {…}, "mail": {…}, "eml": "<base64>"}`, headers `X-MRX-Client`, `X-MRX-Timestamp`,
-`X-MRX-Nonce`, `X-MRX-Signature: v1=<hex>` with
-`HMAC-SHA256(secret, "MRX1\n{client}\n{ts}\n{nonce}\nPOST\n{path}\n{sha256(body)}")`. Answer signature:
-`HMAC-SHA256(secret, "MRX1-RESPONSE\n{nonce}\n{status}\n{sha256(body)}")`. Details in `executor/security.py`.
-Monitoring: `GET /api/prtg?token=…[&format=xml]` and `GET /api/health?token=…` (see
-[Monitoring with PRTG](#monitoring-with-prtg), `executor/monitoring.py`).
-
-## Tests
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install pytest
-.\.venv\Scripts\python.exe -m pytest -q
-```
-
-On Linux: `.venv/bin/python -m pip install pytest && .venv/bin/python -m pytest -q` (the PowerShell tests are skipped
-there, the bash tests run with `/bin/bash`; on Windows they use Git Bash if installed).
-
-The tests start a real HTTPS server; if `mailrouter-office365` is next to this folder, they also check that
-MailRouter's client code talks to the executor correctly.
+Protocol details: [Reference – protocol](docs/reference.md#protocol).

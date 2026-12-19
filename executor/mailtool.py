@@ -4,8 +4,14 @@
 Reads the mail of a job (.eml, otherwise mail.json) and prints what is asked for. Only the Python standard
 library is used, so any Python 3.10+ can run it:  python3 mailtool.py [--eml FILE] [--json FILE] ACTION …
 Without --eml / --json the variables MRX_EML / MRX_JSON of the executor are used.
+It does not import the executor package: the runner passes its path and interpreter to the scripts as
+MRX_MAILTOOL / MRX_PYTHON, and the file may also be copied and used on its own.
 
-Actions (one value per line on stdout; exit code 1 = nothing found / no match, 2 = error):
+If no .eml was sent, the values come from the "mail" object of mail.json (subject, sender, received, body,
+internet_message_id); headers, recipients and attachments are then empty.
+
+Actions (one value per line on stdout, line breaks inside a value become spaces – except for body and find):
+Exit codes: 0 = OK, 1 = nothing found (header, test, find), 2 = error (bad pattern / field / option, unreadable mail).
   subject                                   the subject
   from [--address]                          sender ("Name <address>" or only the address)
   recipients [--type to|cc|bcc|all] [--address]
@@ -43,15 +49,17 @@ from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
 
 FIELDS = ["subject", "body", "html", "from", "to", "cc", "recipients", "headers", "attachment-names"]
+# file extension for attachments without a file name
 EXT = {"application/pdf": ".pdf", "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
        "text/plain": ".txt", "text/html": ".html", "text/calendar": ".ics", "message/rfc822": ".eml",
        "application/zip": ".zip", "application/xml": ".xml", "text/xml": ".xml", "application/json": ".json",
        "text/csv": ".csv"}
-RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM\d|LPT\d)(\..*)?$", re.I)
+RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM\d|LPT\d)(\..*)?$", re.I)      # device names Windows reserves
 
 
 # ------------------------------------------------------------------------------------------------ helpers
 def decode_words(s: str) -> str:
+    """Decodes RFC 2047 encoded words ("=?utf-8?B?…?="); returns the text unchanged if that fails."""
     if s and "=?" in s:
         try:
             return str(make_header(decode_header(s)))
@@ -61,7 +69,10 @@ def decode_words(s: str) -> str:
 
 
 def safe_name(name: str, fallback: str = "unnamed") -> str:
-    n = "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in name or "")
+    """A file name that is valid on Windows and Linux and cannot leave the target folder: characters
+    invalid on Windows (also / and \\) and control characters become "_", reserved device names get a "_"
+    prefix, trailing dots / spaces are removed, the length is limited to 150 (the extension is kept)."""
+    n ="".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in name or "")
     n = n.strip().rstrip(".").strip()
     if RESERVED.match(n):
         n = "_" + n
@@ -75,7 +86,9 @@ def safe_name(name: str, fallback: str = "unnamed") -> str:
 
 
 def html_to_text(h: str) -> str:
-    t = re.sub(r"(?is)<(script|style|head)\b.*?</\1\s*>", "", h)
+    """Rough plain text of an HTML body (for searching / printing, not for display): scripts and styles
+    removed, block ends become line breaks, tags removed, entities decoded, white space collapsed."""
+    t =re.sub(r"(?is)<(script|style|head)\b.*?</\1\s*>", "", h)
     t = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|li|h[1-6]|table)\s*>", "\n", t)
     t = re.sub(r"(?s)<[^>]*>", "", t)
     t = html_mod.unescape(t)
@@ -85,12 +98,18 @@ def html_to_text(h: str) -> str:
 
 
 def address(name: str, addr: str, only_address: bool) -> str:
-    name = " ".join((name or "").split()).strip('"')      # Python < 3.13 may leave double spaces
+    """"Name <address>", or only the address if asked or there is no name."""
+    name =" ".join((name or "").split()).strip('"')      # Python < 3.13 may leave double spaces
     return addr if only_address or not name else f"{name} <{addr}>"
 
 
 # ------------------------------------------------------------------------------------------------ the mail
 class Attachment:
+    """One non-body part of the mail. An attached mail (message/rfc822) is an attachment too: its data is
+    the complete inner mail, its name the inner subject + ".eml" if it has no file name.
+    `inline` = part of the body (an image of the HTML text), `embedded_in` = subject of the attached mail it
+    comes from (only with --embedded)."""
+
     def __init__(self, part, number: int, embedded_in: str = ""):
         self.part = part
         self.content_type = part.get_content_type()
@@ -103,23 +122,27 @@ class Attachment:
         self.name = name or f"attachment-{number}{EXT.get(self.content_type, '.bin')}"
         disposition = (part.get_content_disposition() or "").lower()
         self.content_id = str(part.get("Content-ID", "") or "").strip().strip("<>")
-        self.inline = disposition != "attachment" and (disposition == "inline" or bool(self.content_id))
+        # explicit "attachment" wins; otherwise "inline" or a Content-ID (referenced by cid: in the HTML)
+        self.inline =disposition != "attachment" and (disposition == "inline" or bool(self.content_id))
         self.embedded_in = embedded_in
         self.data = self._data(inner)
 
     def _inner(self):
+        """The attached mail as message object, None for other attachments."""
         if not self.is_mail:
             return None
         payload = self.part.get_payload()
         return payload[0] if isinstance(payload, list) and payload else None
 
     def _data(self, inner) -> bytes:
+        """The decoded content (an attached mail as .eml bytes with CRLF line ends)."""
         if inner is not None:
             return inner.as_bytes(policy=policy.SMTP)
         return self.part.get_payload(decode=True) or b""
 
 
 def _leaves(part):
+    """All non-multipart parts, depth first (an attached mail is a leaf – its parts are not entered)."""
     if part.get_content_maintype() == "multipart":
         for p in part.iter_parts():
             yield from _leaves(p)
@@ -128,11 +151,13 @@ def _leaves(part):
 
 
 def _is_body(part) -> bool:
+    """Text or HTML that is part of the message text (not a .txt / .html file attached to it)."""
     return (part.get_content_type() in ("text/plain", "text/html")
             and (part.get_content_disposition() or "") != "attachment" and not part.get_filename())
 
 
 def _text(part) -> str:
+    """The text of a part. Unknown or wrong charsets: UTF-8, else Windows-1252 (the usual culprit)."""
     try:
         return part.get_content()
     except (LookupError, UnicodeError, AttributeError):
@@ -144,6 +169,9 @@ def _text(part) -> str:
 
 
 class Mail:
+    """The mail of a job: parsed from the .eml if there is one (`msg`), with the "mail" object of mail.json
+    (`meta`) as fallback. Missing files are no error – the values are then empty."""
+
     def __init__(self, eml: str = "", json_path: str = ""):
         self.msg = None
         self.meta: dict = {}
@@ -164,6 +192,7 @@ class Mail:
         return [(k, decode_words(str(v))) for k, v in self.msg.items()]
 
     def addresses(self, name: str) -> list[tuple[str, str]]:
+        """(display name, address) of an address header (from, to, cc, bcc, reply-to)."""
         if self.msg is None:
             if name == "from" and self.meta.get("sender"):
                 return [(self.meta.get("sender_name") or "", self.meta["sender"])]
@@ -172,7 +201,7 @@ class Mail:
         for raw in self.msg.get_all(name) or []:
             try:
                 out += [(a.display_name, a.addr_spec) for a in raw.addresses if a.addr_spec]
-            except (AttributeError, IndexError, ValueError):
+            except (AttributeError, IndexError, ValueError):     # malformed header: the old, lenient parser
                 out += [(n, a) for n, a in getaddresses([str(raw)]) if "@" in a]
         return out
 
@@ -184,6 +213,7 @@ class Mail:
 
     @property
     def date(self) -> str:
+        """The Date header (or "received" of mail.json) as ISO 8601; no time zone is taken as UTC."""
         try:
             if self.msg is not None and self.msg.get("Date"):
                 d = parsedate_to_datetime(str(self.msg["Date"]))
@@ -198,6 +228,8 @@ class Mail:
         return d.isoformat()
 
     def body(self, as_html: bool = False) -> str:
+        """The message text: all text/plain parts, or the HTML converted to text if there are none.
+        as_html: the first HTML part ("" for a text-only mail)."""
         if self.msg is None:
             b = str(self.meta.get("body") or "")
             is_html = bool(re.search(r"(?i)<(html|body|div|p|br|table)\b", b))
@@ -210,6 +242,7 @@ class Mail:
         return text if text.strip() else (html_to_text(htmls[0]) if htmls else "")
 
     def attachments(self, embedded: bool = False) -> list[Attachment]:
+        """All attachments (inline images included); embedded: also those of attached mails, recursively."""
         return self._attachments(self.msg, embedded, "") if self.msg is not None else []
 
     def _attachments(self, root, embedded: bool, embedded_in: str) -> list[Attachment]:
@@ -227,6 +260,7 @@ class Mail:
         return out
 
     def field_values(self, field: str) -> list[str]:
+        """The values a search field (FIELDS) consists of; each value is searched separately."""
         if field == "subject":
             return [self.subject]
         if field == "body":
@@ -246,7 +280,8 @@ class Mail:
 
 # ------------------------------------------------------------------------------------------------ actions
 def _filter(atts: list[Attachment], args) -> list[Attachment]:
-    names = args.name or ["*"]
+    """The attachments that pass FILTER (all conditions; --name: any of the patterns, case-insensitive)."""
+    names =args.name or ["*"]
     out = []
     for a in atts:
         if args.exclude_inline and a.inline:
@@ -259,6 +294,8 @@ def _filter(atts: list[Attachment], args) -> list[Attachment]:
 
 
 def _matcher(pattern: str, args):
+    """A function value -> [(matched text, named groups)] for one pattern in the chosen mode.
+    --wildcard must match the whole value, --fixed and regex find the text anywhere (regex: every match)."""
     if args.wildcard:
         rx = re.compile(fnmatch.translate(pattern), re.S | (0 if args.case_sensitive else re.I))
         return lambda v: [(v, {})] if rx.match(v) else []
@@ -273,7 +310,9 @@ def _matcher(pattern: str, args):
 
 
 def _hits(mail: Mail, patterns: list[str], args):
-    fields = FIELDS if "all" in args.fields else args.fields
+    """Yields (pattern, matched text, groups) for every match in the selected fields (lazily, so test
+    and find --first stop at the first hit)."""
+    fields =FIELDS if "all" in args.fields else args.fields
     for field in fields:
         for value in mail.field_values(field):
             if not value:
@@ -284,6 +323,9 @@ def _hits(mail: Mail, patterns: list[str], args):
 
 
 def _save(atts: list[Attachment], folder: Path, args) -> list[Path]:
+    """Writes the attachments into `folder` (created if needed) and returns the written files.
+    Names go through safe_name, so a name from the mail cannot point outside the folder.
+    --if-exists: rename -> "name (2).ext", skip -> message on stderr, overwrite."""
     folder.mkdir(parents=True, exist_ok=True)
     saved = []
     for a in atts:
@@ -304,6 +346,8 @@ def _save(atts: list[Attachment], folder: Path, args) -> list[Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Command line entry point; returns the exit code (see the module docstring)."""
+    # UTF-8 and "\n" whatever the console / code page: scripts read the output as UTF-8 lines
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", newline="\n")
@@ -369,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"mailtool: {exc}", file=sys.stderr)
         return 2
+    # test / find: check fields and patterns first, so a typo is an error (2) and not "no match" (1)
     if fields := getattr(args, "fields", None):
         unknown = [f for f in fields if f not in FIELDS + ["all"]]
         if unknown:

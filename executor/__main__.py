@@ -1,4 +1,4 @@
-"""Command line.
+"""Command line: setup and administration of the executor, and the entry point of the service.
 
   python -m executor init [--name HOST …] [--port N]   create config.yaml, access.txt and the TLS certificate
   python -m executor set-port N                     change the HTTPS port (config.yaml + firewall rule)
@@ -12,7 +12,13 @@
                                                     (Windows service or systemd unit on Linux)
 
 The data folder is %ProgramData%\\MailRouterExecutor (Windows) or /var/lib/mailrouter-executor (Linux) unless
---data or MRX_DATA says otherwise.
+--data or MRX_DATA says otherwise. It holds everything of one installation: config.yaml (with the client
+secrets), access.txt, tls/ (certificate and private key), scripts/, jobs/ and executor.log – which is why
+init restricts its permissions to administrators and the service account (restrict_acl).
+
+"run" and the service both end up in run_until(), which loads the config and starts server.serve().
+The hidden subcommand "service-host" is what the Windows service starts (see service.py).
+Exit codes: 0 = OK, 1 = failed, 2 = configuration error (message on stderr).
 """
 from __future__ import annotations
 
@@ -31,6 +37,8 @@ from .security import cert_fingerprint, generate_certificate, new_secret
 
 log = logging.getLogger("executor")
 
+# config.yaml written by "init". {restart}, {monitoring} and {commands} are filled per platform by
+# config_template() with str.replace – not str.format, because the text contains YAML braces ({}, {eml} …).
 CONFIG_BASE = """\
 # MailRouter Executor – configuration. Changes need a restart of the service:
 #   {restart}
@@ -99,7 +107,8 @@ COMMANDS_LINUX = """\
 
 
 def config_template() -> str:
-    base = CONFIG_BASE.replace("{monitoring}", config_mod.MONITORING_BLOCK)
+    """The initial config.yaml for this platform (restart hint and example commands differ)."""
+    base =CONFIG_BASE.replace("{monitoring}", config_mod.MONITORING_BLOCK)
     if os.name == "nt":
         return base.replace("{restart}", "python -m executor service restart   (or: Restart-Service "
                                    "MailRouterExecutor)").replace("{commands}", COMMANDS_WINDOWS)
@@ -109,10 +118,12 @@ def config_template() -> str:
 
 CONFIG_TEMPLATE = config_template()          # for this platform
 
+# script templates shipped with the package; "init" copies them into <data>/scripts
 TEMPLATE_FILE = Path(__file__).parent / "templates" / "mail-template.ps1"
 TEMPLATE_FILE_SH = Path(__file__).parent / "templates" / "mail-template.sh"
 
-SAMPLE_SCRIPT = r"""# Example command: copies the mail into a folder. Parameters come from the executor.
+# scripts/save-mail.ps1 / .sh – the example command "save-mail" of the initial config.yaml
+SAMPLE_SCRIPT =r"""# Example command: copies the mail into a folder. Parameters come from the executor.
 param([string]$Eml, [string]$Json)
 $data = Get-Content -Raw -Encoding UTF8 $Json | ConvertFrom-Json
 $target = Join-Path (Split-Path $PSScriptRoot) "inbox"      # <data folder>\inbox
@@ -132,7 +143,8 @@ echo "saved mail '${MRX_SUBJECT:-}' from ${MRX_SENDER:-}"
 
 
 def service_module():
-    """Windows service (pywin32) or systemd unit (Linux)."""
+    """Windows service (pywin32) or systemd unit (Linux). Both modules offer the same functions
+    (manage, state, update_firewall_port); imported lazily because pywin32 only exists on Windows."""
     if os.name == "nt":
         from . import service
     else:
@@ -141,6 +153,7 @@ def service_module():
 
 
 def default_data_dir() -> Path:
+    """The data folder when --data is not given: MRX_DATA, otherwise the platform default."""
     if os.environ.get("MRX_DATA"):
         return Path(os.environ["MRX_DATA"])
     if os.name == "nt":
@@ -149,8 +162,9 @@ def default_data_dir() -> Path:
 
 
 def setup_logging(cfg: config_mod.Config | None, console: bool = True) -> None:
+    """Console and / or rotating log file as configured; replaces any earlier logging setup (force=True)."""
     handlers: list[logging.Handler] = []
-    if console and sys.stdout:
+    if console and sys.stdout:                  # a Windows service has no sys.stdout
         handlers.append(logging.StreamHandler(sys.stdout))
     if cfg and cfg.log_file:
         cfg.log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -169,13 +183,15 @@ def restrict_acl(path: Path, extra_account: str | None = None) -> None:
         set_owner(path, extra_account)
         return
     import subprocess
+    # well-known SIDs instead of names (names are localised): S-1-5-32-544 = Administrators, S-1-5-18 = SYSTEM
     grants = ["/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-18:(OI)(CI)F"]
-    me = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True).stdout
+    me =subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True).stdout
     sid = me.strip().split(",")[-1].strip('"') if me.strip() else ""
     if sid.startswith("S-1-5-21-"):             # the (admin) user running this keeps access – not SYSTEM etc.
         grants += ["/grant:r", f"*{sid}:(OI)(CI)F"]
-    if extra_account:
+    if extra_account:                           # the service account: modify (jobs, log), not change permissions
         grants += ["/grant:r", f"{extra_account}:(OI)(CI)M"]
+    # /inheritance:r drops the permissions inherited from ProgramData (there: Users may read)
     r = subprocess.run(["icacls", str(path), "/inheritance:r", *grants, "/Q"], capture_output=True, text=True)
     if r.returncode == 0:      # everything inside inherits exactly these permissions
         r = subprocess.run(["icacls", str(path / "*"), "/reset", "/T", "/C", "/Q"], capture_output=True,
@@ -185,6 +201,10 @@ def restrict_acl(path: Path, extra_account: str | None = None) -> None:
 
 
 def cmd_init(data: Path, names: list[str], force: bool, port: int | None = None) -> int:
+    """Creates the data folder: config.yaml, example script, script template, access.txt, TLS certificate,
+    restricted permissions. Existing files are kept (config and certificate are replaced with --force), so
+    init can be run again after an update; only the script template is always refreshed.
+    `names` are the DNS names / IPs for the certificate."""
     data.mkdir(parents=True, exist_ok=True)
     cfg_path = data / "config.yaml"
     if cfg_path.exists() and not force:
@@ -199,6 +219,7 @@ def cmd_init(data: Path, names: list[str], force: bool, port: int | None = None)
     script = data / "scripts" / ("save-mail.ps1" if windows else "save-mail.sh")
     if not script.exists():
         script.parent.mkdir(parents=True, exist_ok=True)
+        # "\n": bash fails on CRLF ("\r: command not found"); PowerShell accepts either
         script.write_text(SAMPLE_SCRIPT if windows else SAMPLE_SCRIPT_SH, encoding="utf-8", newline="\n")
     src = TEMPLATE_FILE if windows else TEMPLATE_FILE_SH
     template = data / "scripts" / src.name                     # refreshed on every init (update): copy it to use it
@@ -214,7 +235,7 @@ def cmd_init(data: Path, names: list[str], force: bool, port: int | None = None)
                        "# 203.0.113.10        # MailRouter server\n"
                        "# mailrouter.example.com  # or its DNS name\n", encoding="utf-8")
         print(f"created {acc} – add the address of your MailRouter server(s)!")
-    cfg = config_mod.load(data)
+    cfg = config_mod.load(data)                 # validates the (new or kept) config and resolves the cert paths
     if not cfg.cert.exists() or force:
         generate_certificate(cfg.cert, cfg.key, names)
         print(f"created TLS certificate {cfg.cert}")
@@ -225,6 +246,7 @@ def cmd_init(data: Path, names: list[str], force: bool, port: int | None = None)
 
 
 def mailrouter_block(cfg: config_mod.Config, client_id: str, secret: str) -> str:
+    """The "executors:" block for MailRouter's config.yaml (URL, client id, secret, pinned fingerprint)."""
     host = socket.getfqdn()
     port = "" if cfg.port == 443 else f":{cfg.port}"
     return (f"executors:\n  {host.split('.')[0].lower()}:\n"
@@ -235,6 +257,8 @@ def mailrouter_block(cfg: config_mod.Config, client_id: str, secret: str) -> str
 
 
 def cmd_add_client(data: Path, name: str, commands: str) -> int:
+    """Adds a client with a new random secret to config.yaml and prints the block for MailRouter's
+    config.yaml. `commands` is a comma separated list of command names (empty = "*")."""
     secret = new_secret()
     cmds = [c.strip() for c in commands.split(",") if c.strip()] or ["*"]
     config_mod.append_client(data, name, secret, cmds)
@@ -247,7 +271,8 @@ def cmd_add_client(data: Path, name: str, commands: str) -> int:
 
 
 def cmd_set_port(data: Path, port: int) -> int:
-    old = config_mod.load(data).port
+    """Changes the port in config.yaml and in the firewall rule of the service (if there is one)."""
+    old =config_mod.load(data).port
     config_mod.set_port(data, port)
     print(f"port changed in {data / 'config.yaml'}: {old} -> {port}")
     service = service_module()
@@ -263,6 +288,7 @@ def cmd_set_port(data: Path, port: int) -> int:
 
 
 def cmd_check(data: Path) -> int:
+    """Loads the config (errors -> exit code 2 in main) and prints a summary with hints."""
     cfg = config_mod.load(data)
     print(f"config OK: {len(cfg.clients)} client(s), {len(cfg.commands)} command(s), port {cfg.port}")
     if cfg.log_file:
@@ -287,11 +313,13 @@ def cmd_check(data: Path) -> int:
 
 
 def monitoring_url(cfg: config_mod.Config, token: str) -> str:
+    """The URL to enter in the PRTG sensor."""
     port = "" if cfg.port == 443 else f":{cfg.port}"
     return f"https://{socket.getfqdn()}{port}/api/prtg?token={token}"
 
 
 def cmd_monitoring(data: Path, new_token: bool, off: bool) -> int:
+    """Creates / removes the monitoring token if asked, then shows the URL and the current figures."""
     from . import monitoring as mon
     if new_token or off:
         token = mon.new_token() if new_token else ""
@@ -322,6 +350,7 @@ def cmd_monitoring(data: Path, new_token: bool, off: bool) -> int:
 
 
 def run_until(data: Path, stop: threading.Event, console: bool = True) -> None:
+    """Runs the HTTPS server until `stop` is set (Ctrl+C in "run", the service manager for the service)."""
     cfg = config_mod.load(data)
     setup_logging(cfg, console)
     from .server import serve
@@ -335,9 +364,11 @@ def run_until(data: Path, stop: threading.Event, console: bool = True) -> None:
 
 
 def cmd_test(args) -> int:
+    """Calls an executor like MailRouter does: /v1/ping, or /v1/execute with a test mail if --command is
+    given. Exit code 0 if the answer is a 2xx status."""
     from .client import call
     import urllib3
-    urllib3.disable_warnings()
+    urllib3.disable_warnings()          # the certificate is self-signed; the fingerprint pins it instead
     if args.command:
         payload = {"command": args.command, "params": dict(p.split("=", 1) for p in args.param),
                    "mail": {"subject": "Test from MailRouter Executor", "sender": "test@example.com",
@@ -356,7 +387,8 @@ def cmd_test(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="executor", description=f"MailRouter Executor {__version__}")
+    """Parses the command line and runs the subcommand; returns the exit code."""
+    ap =argparse.ArgumentParser(prog="executor", description=f"MailRouter Executor {__version__}")
     ap.add_argument("--data", type=Path, default=None, help="data folder (default: %(default)s)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init")
@@ -395,6 +427,7 @@ def main(argv: list[str] | None = None) -> int:
     data = (args.data or default_data_dir()).resolve()
 
     try:
+        # subcommands that work on the data folder directly (followed by the ownership fix below)
         if args.cmd in ("init", "set-port", "add-client", "check", "monitoring"):
             if args.cmd == "init":
                 rc = cmd_init(data, args.name, args.force, args.port)
