@@ -140,6 +140,33 @@ def update_firewall_port(port: int, data: Path | None = None) -> None:
         print(f"firewall: rule not changed ({r.stdout.strip() or r.stderr.strip()}) – run as administrator")
 
 
+# names of LocalSystem as the service manager reports / accepts them (lower case)
+_LOCAL_SYSTEM = {"localsystem", ".\\localsystem", "nt authority\\system"}
+
+
+def is_local_system(account: str | None) -> bool:
+    """True for an empty account (= LocalSystem when installing) and the names of LocalSystem."""
+    return not account or account.strip().lower() in _LOCAL_SYSTEM
+
+
+def installed_account() -> str | None:
+    """The account the installed service runs under ("LocalSystem", "NT SERVICE\\…", ".\\user" …),
+    None if the service is not installed or cannot be queried (pywin32 missing, no rights)."""
+    try:
+        import win32service
+        hscm = win32service.OpenSCManager(None, None, win32service.SC_MANAGER_CONNECT)
+        try:
+            hs = win32service.OpenService(hscm, SERVICE_NAME, win32service.SERVICE_QUERY_CONFIG)
+            try:
+                return win32service.QueryServiceConfig(hs)[7] or None
+            finally:
+                win32service.CloseServiceHandle(hs)
+        finally:
+            win32service.CloseServiceHandle(hscm)
+    except Exception:                   # not installed, pywin32 missing, access denied
+        return None
+
+
 def state() -> str | None:
     """"running", "stopped", … or None if the service is not installed."""
     try:
@@ -157,7 +184,8 @@ def manage(action: str, data: Path, user: str | None, password: str | None, fire
     """`service <action>`: install, remove, start, stop, restart or status. Returns the exit code.
 
     install: checks the configuration, registers the service (automatic, delayed start, under `user` /
-    `password` or LocalSystem), sets restart-on-failure, restricts the data folder's ACL to Administrators, SYSTEM
+    `password` or LocalSystem) – or, if it is already installed (update), changes its registration in place:
+    then without `user` the account and its password stay as they are. Sets restart-on-failure, restricts the data folder's ACL to Administrators, SYSTEM
     and the service account, and opens the firewall with `firewall`. remove: stops and deletes the service and the
     firewall rule; the data folder stays. Most actions need an elevated console (access denied -> hint).
     """
@@ -176,10 +204,23 @@ def manage(action: str, data: Path, user: str | None, password: str | None, fire
                 raise SystemExit("TLS certificate missing – run 'init' first")
             exe, args = _exe_and_args(data)
             # delayed start: the network (and DNS for access.txt names) is usually up by then
-            win32serviceutil.InstallService(
-                None, SERVICE_NAME, DISPLAY_NAME, startType=win32service.SERVICE_AUTO_START,
-                exeName=exe, exeArgs=args, userName=user, password=password, description=DESCRIPTION,
-                delayedstart=True)
+            if state() is None:
+                win32serviceutil.InstallService(
+                    None, SERVICE_NAME, DISPLAY_NAME, startType=win32service.SERVICE_AUTO_START,
+                    exeName=exe, exeArgs=args, userName=None if is_local_system(user) else user,
+                    password=password, description=DESCRIPTION, delayedstart=True)
+            else:
+                # update: new Python path / command line. userName None = keep the account and its password
+                # (so an update cannot silently switch the service back to LocalSystem); for LocalSystem the
+                # service manager wants an empty password.
+                if user and is_local_system(user):
+                    user, password = "LocalSystem", ""
+                win32serviceutil.ChangeServiceConfig(
+                    None, SERVICE_NAME, startType=win32service.SERVICE_AUTO_START, userName=user or None,
+                    password=password, exeName=exe, exeArgs=args, displayName=DISPLAY_NAME,
+                    description=DESCRIPTION, delayedstart=True)
+                print(f"service '{SERVICE_NAME}' already installed – registration updated")
+            user = installed_account() or user
             # restart automatically after a crash: 10 s, 60 s, then every 5 min (failure counter reset after 1 day);
             # not available through pywin32, hence sc.exe
             subprocess.run(["sc.exe", "failure", SERVICE_NAME, "reset=", "86400",

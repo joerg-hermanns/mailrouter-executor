@@ -34,7 +34,7 @@ executor service install|remove|start|stop|restart|status [--user ACCOUNT] [--pa
 | `monitoring` | shows whether monitoring is on, the URL and what the sensor would show now (from the job folders; live counters such as refused requests only in the running service's `/api/health`). `--new-token` switches it on / replaces the token, `--off` switches it off. Restart afterwards. |
 | `run` | runs the server in the foreground (Ctrl+C stops) – for tests; stop the service first, it uses the same port |
 | `test` | calls an executor like MailRouter does: without `--command` a ping (shows the version and the commands this client may run), with `--command` a real job with test mail data (subject, sender, rule `test`; no `.eml`); `--param` sets rule parameters. Works from any machine with this project, Windows or Linux. |
-| `service …` | Windows: the service **MailRouterExecutor** (delayed automatic start; restart after a crash after 10 s / 60 s / 5 min; `--user` / `--password` for another account, `--firewall` opens the port). Linux: the systemd unit **mailrouter-executor** (`Restart=on-failure` after 10 s, `UMask=0077`, `CAP_NET_BIND_SERVICE`; `--user` default `mailrouter-executor`, `--firewall` for ufw / firewalld). `remove` also removes the firewall rule. |
+| `service …` | Windows: the service **MailRouterExecutor** (delayed automatic start; restart after a crash after 10 s / 60 s / 5 min; `--user` / `--password` for another account, `--firewall` opens the port). On an existing service `install` updates its registration in place – without `--user` the account and its password stay. Linux: the systemd unit **mailrouter-executor** (`Restart=on-failure` after 10 s, `UMask=0077`, `CAP_NET_BIND_SERVICE`; `--user` default `mailrouter-executor`, `--firewall` for ufw / firewalld). `remove` also removes the firewall rule. |
 
 `--data FOLDER` (before the command) or the environment variable `MRX_DATA` selects another data folder.
 Exit codes: 0 OK, 1 failed, 2 configuration error.
@@ -118,7 +118,7 @@ Details: `executor/security.py` (signatures), `executor/server.py` (routing), `e
 
 The token may also be sent as header `X-Executor-Token`. Monitoring off → 403; wrong token → 403 and counted as a
 failed authentication. Answers are cached for 25 s (the size of the job folder for 10 minutes). Figures: `-1` for
-*Last job age* = no job in 24 h, for *Certificate days left* = certificate missing, for *Free disk space* = unknown.
+*Last job age* = no job in 24 h, for *Certificate days left* = certificate expired or missing, for *Free disk space* = unknown.
 Details: `executor/monitoring.py`.
 
 ## Tests

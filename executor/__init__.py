@@ -14,4 +14,4 @@ How a request flows through the modules:
 
 The data folder (config.yaml, access.txt, tls/, scripts/, jobs/, executor.log) is described in __main__.py.
 """
-__version__ = "1.7.3"
+__version__ = "1.7.4"

@@ -134,9 +134,9 @@ The script
 | `-Names a.example.com,10.0.0.5` | DNS names / IP addresses for the certificate – the host name and `localhost` are always added (informational: MailRouter checks the fingerprint, not the name). Only used when a new certificate is created. |
 | `-Port 8443` | HTTPS port (default **443**; another one e.g. when IIS already uses 443). Without `-Port` an update keeps the configured port. |
 | `-PythonVersion 3.14` | use exactly this Python (default: the newest installed one) |
-| `-User "NT SERVICE\MailRouterExecutor"` | run the service under a virtual account instead of LocalSystem – then give this account the rights your commands need (folders, shares, programs). Accounts with a password: `executor service install --user … --password …`. |
-| `-DataDir D:\Executor` | another data folder |
-| `-NoFirewall` / `-NoStart` | no firewall rule / do not start the service yet |
+| `-User "NT SERVICE\MailRouterExecutor"` | run the service under a virtual account instead of LocalSystem – then give this account the rights your commands need (folders, shares, programs). Accounts with a password: `executor service install --user … --password …`. An update without `-User` keeps the account; back to LocalSystem: `-User LocalSystem`. |
+| `-DataDir D:\Executor` | another data folder (an update without it keeps the folder of the installed service) |
+| `-NoFirewall` / `-NoStart` | no firewall rule (kept on updates: without a rule none is created) / do not start the service yet |
 | `-Uninstall` | remove the service, its firewall rule and `.venv` – see [Uninstall](#updates-python-certificate-uninstall) |
 | `-Uninstall -RemoveData` | … and delete the data folder (`config.yaml`, client secrets, certificate, jobs, log) |
 
@@ -197,7 +197,11 @@ The script
 | `--python /usr/bin/python3.12` | use exactly this Python |
 | `--data-dir /srv/executor` | another data folder |
 | `--no-firewall` / `--no-start` | do not open the port / do not start the service yet |
+| `--uninstall` / `--uninstall --remove-data` | remove the installation – see [Uninstall](#updates-python-certificate-uninstall) |
 | `--help` | show the options |
+
+An update without `--data-dir`, `--user` or `--no-firewall` takes them over from the installed unit (the port is
+opened again only if the installer opened it before).
 
 **Rights of the commands:** they run as user `mailrouter-executor` – give this user access to the folders your
 scripts use (`sudo chown mailrouter-executor: /srv/invoices` or a group), or run the service under another account
@@ -420,7 +424,7 @@ an hour. Behind NAT the executor sees the address MailRouter's connections come 
 | allowed addresses | edit `access.txt` | no | – |
 | port | `set-port N` | yes | change the URL (`https://host:N`) |
 | monitoring with PRTG on / new token / off | `monitoring --new-token` / `--off` | yes | – (URL in the PRTG sensor) |
-| service account | run the installer again with `-User` / `--user` (and the other options you used) | (done by the script) | – |
+| service account | run the installer again with `-User` / `--user` | (done by the script) | – |
 | longer-running command | `timeout:` of the command | yes | raise the executor's *timeout* there too |
 
 ## Monitoring with PRTG
@@ -463,7 +467,7 @@ restart. Wrong tokens count like wrong signatures: after 10 within 10 minutes th
 | Errors logged 24h · Warnings logged 24h | lines in `executor.log` | errors: warning > 0 |
 | Clients · Commands | configured | no client: warning |
 | Access list active | 1 = `access.txt` is on | 0: warning |
-| Certificate days left | until the TLS certificate expires | warning below `warn_cert_days` (30); expired: Health = error |
+| Certificate days left | until the TLS certificate expires; `-1` = expired or missing | warning below `warn_cert_days` (30), error below 0 |
 | Free disk space | MB free on the disk of the data folder | warning below `warn_free_disk_mb` (1024), error below 100 |
 | Job folder size | MB in `jobs` (kept `keep_jobs_days`) | |
 
@@ -492,20 +496,19 @@ For other tools (e.g. Uptime Kuma) there is `/api/health?token=…`: plain JSON 
 
 ## Updates, Python, certificate, uninstall
 
-**Update the executor** – fetch the new version and run the installer again **with the options of the first
-installation** (`-User` / `-DataDir` / `-NoFirewall`, Linux `--user` / `--data-dir` / `--no-firewall`). Without them it
-uses the defaults again – e.g. LocalSystem instead of your service account, or a new empty data folder. The installer
-keeps `config.yaml`, `access.txt`, the certificate, your scripts and the jobs, updates the packages, the templates and
-the service, and restarts it.
+**Update the executor** – fetch the new version and run the installer again. Without options it keeps the setup of
+the installed service: service account (on Windows including its password), data folder, port and whether a firewall
+rule exists. It keeps `config.yaml`, `access.txt`, the certificate, your scripts and the jobs, updates the packages,
+the templates and the service, and restarts it.
 
 ```powershell
 cd "C:\Program Files\MailRouterExecutor"
 git pull                          # or unpack the new ZIP over it and run Unblock-File again
-.\install.ps1                     # + your options, e.g. -User "NT SERVICE\MailRouterExecutor"
+.\install.ps1
 ```
 
 ```bash
-cd /opt/mailrouter-executor && sudo git pull && sudo ./install.sh     # + your options
+cd /opt/mailrouter-executor && sudo git pull && sudo ./install.sh
 ```
 
 **Update Python** – bugfix releases (3.14.7 → 3.14.8): just install them, nothing else to do. New version on Windows
@@ -527,19 +530,22 @@ cd "C:\Program Files\MailRouterExecutor"
 .\install.ps1 -Uninstall -RemoveData     # ... and deletes the data folder as well
 ```
 
-Add `-DataDir` if you installed with another data folder. Without `-RemoveData` the data folder stays (clients,
+The data folder of the installed service is found by itself. Without `-RemoveData` the data folder stays (clients,
 secrets, certificate, jobs) – a new installation uses it again, MailRouter then needs no new fingerprint. Afterwards
 delete the program folder (`cd \; Remove-Item -Recurse -Force "C:\Program Files\MailRouterExecutor"`) and the executor
 in MailRouter (*App-Settings → Executors*).
 
-**Uninstall on Linux** (`install.sh` has no uninstall option):
+**Uninstall on Linux:**
 
 ```bash
 cd /opt/mailrouter-executor
-sudo .venv/bin/python -m executor service remove      # stops, disables and removes the unit, closes the port
-sudo userdel mailrouter-executor
-sudo rm -rf /opt/mailrouter-executor /var/lib/mailrouter-executor    # program; data incl. secrets and jobs
+sudo ./install.sh --uninstall                 # removes the unit, the firewall port, the user mailrouter-executor and .venv
+sudo ./install.sh --uninstall --remove-data   # ... and deletes the data folder as well
+cd / && sudo rm -rf /opt/mailrouter-executor  # the program folder
 ```
+
+Without `--remove-data` the data folder stays, like on Windows. A service account given with `--user` is not
+deleted.
 
 ## Troubleshooting
 

@@ -128,7 +128,7 @@ class Metrics:
     clients: int = 0
     commands: int = 0
     access_list_on: int = 0               # 1 = access.txt is enabled (int: it is a PRTG channel)
-    cert_days_left: int = -1              # -1 = certificate missing / unreadable, 0 = expired (or today)
+    cert_days_left: int = -1              # -1 = certificate missing, unreadable or expired, 0 = expires today
     disk_free_mb: float = 0.0             # free space on the data folder's disk, -1 = unknown
     jobs_folder_mb: float = 0.0
     failing_commands: dict[str, int] = field(default_factory=dict)   # command name -> jobs not OK in 24 h
@@ -289,7 +289,8 @@ class Monitor:
         # certificate, disk
         days = _cert_days_left(cfg.cert, dt.datetime.now(dt.timezone.utc))
         if days is not None:
-            m.cert_days_left = max(0, days)
+            # expired = -1 like "missing": PRTG's error limit (limitminerror=0) fires only below 0
+            m.cert_days_left = days if days >= 0 else -1
         try:
             m.disk_free_mb = round(shutil.disk_usage(cfg.data_dir).free / 1048576, 1)
         except OSError:

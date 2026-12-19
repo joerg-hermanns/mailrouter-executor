@@ -143,6 +143,17 @@ def test_errors_certificate_and_disk(server, tmp_path):
     ch = {c["channel"]: c for c in mon.prtg_json(m, server.cfg.monitoring)["prtg"]["result"]}
     assert ch["Certificate days left"]["limitminwarning"] == 30 and ch["Free disk space"]["limitminwarning"] == 10 ** 7
 
+    assert ch["Certificate days left"]["limitminerror"] == 0                       # fires below 0, i.e. at -1
+
+    server.monitor._cached = None
+    orig = mon._cert_days_left
+    mon._cert_days_left = lambda cert, now: -3                                      # expired 3 days ago
+    try:
+        m = server.monitor.collect(use_cache=False)
+    finally:
+        mon._cert_days_left = orig
+    assert m.cert_days_left == -1 and m.health == mon.ERROR and "TLS certificate expired" in m.text
+
     server.cfg.cert = tmp_path / "missing.crt"
     m = server.monitor.collect(use_cache=False)
     assert m.health == mon.ERROR and "TLS certificate missing" in m.text

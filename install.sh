@@ -5,6 +5,8 @@
 #     sudo ./install.sh                                    # port 443, data in /var/lib/mailrouter-executor
 #     sudo ./install.sh --name executor1.example.com       # DNS name(s) for the TLS certificate
 #     sudo ./install.sh --port 8443
+#     sudo ./install.sh --uninstall                        # remove the service, its firewall port and .venv
+#     sudo ./install.sh --uninstall --remove-data          # ... and the data folder (config, secrets, certificate, jobs)
 #
 # Options:
 #   --data-dir DIR    data folder (config.yaml, access.txt, tls/, scripts/, jobs/) – default /var/lib/mailrouter-executor
@@ -14,9 +16,12 @@
 #   --python PATH     Python 3.10+ to use (default: the newest python3.x found)
 #   --no-firewall     do not open the port in ufw / firewalld
 #   --no-start        install, but do not start the service
+#   --uninstall       remove the service (unit, firewall port), the service user mailrouter-executor and .venv
+#   --remove-data     with --uninstall: delete the data folder too
 #
 # Running it again updates: Python packages, the service unit and the script templates. config.yaml,
-# access.txt, the certificate and your scripts are kept.
+# access.txt, the certificate and your scripts are kept. Without options an update keeps the data folder, the
+# service account and the firewall choice of the installed unit.
 set -Eeuo pipefail
 
 PROGRAM_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -29,6 +34,11 @@ SERVICE_USER=mailrouter-executor
 PYTHON=""
 FIREWALL=1
 START=1
+UNINSTALL=0
+REMOVE_DATA=0
+GIVEN=" "              # options given on the command line (the others are taken from an existing installation)
+UNIT_FILE=/etc/systemd/system/$SERVICE.service      # = UNIT_FILE in executor/service_linux.py
+FIREWALL_MARK=.firewall-port                         # = FIREWALL_MARK there: port opened by 'service install'
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 step() { printf '\n==> %s\n' "$*"; }
@@ -36,14 +46,16 @@ step() { printf '\n==> %s\n' "$*"; }
 # ---- options (--help prints the comment block at the top of this file) ----
 while (($#)); do
     case "$1" in
-        --data-dir) DATA_DIR="${2:?--data-dir needs a folder}"; shift 2 ;;
+        --data-dir) DATA_DIR="${2:?--data-dir needs a folder}"; GIVEN+="data "; shift 2 ;;
         --name) NAMES+=("${2:?--name needs a value}"); shift 2 ;;
         --port) PORT="${2:?--port needs a number}"; shift 2 ;;
-        --user) SERVICE_USER="${2:?--user needs a name}"; shift 2 ;;
+        --user) SERVICE_USER="${2:?--user needs a name}"; GIVEN+="user "; shift 2 ;;
         --python) PYTHON="${2:?--python needs a path}"; shift 2 ;;
-        --no-firewall) FIREWALL=0; shift ;;
+        --no-firewall) FIREWALL=0; GIVEN+="firewall "; shift ;;
         --no-start) START=0; shift ;;
-        -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --uninstall) UNINSTALL=1; shift ;;
+        --remove-data) REMOVE_DATA=1; shift ;;
+        -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
 done
@@ -54,6 +66,66 @@ command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] || die "systemd 
 [[ -f "$PROGRAM_DIR/requirements.txt" && -d "$PROGRAM_DIR/executor" ]] || die "run this script from the program folder"
 if [[ -n "$PORT" ]] && ! [[ "$PORT" =~ ^[0-9]+$ && "$PORT" -ge 1 && "$PORT" -le 65535 ]]; then
     die "--port must be 1 … 65535"
+fi
+((REMOVE_DATA && !UNINSTALL)) && die "--remove-data only together with --uninstall"
+
+# ---- existing installation: take over data folder, account and firewall choice from its unit ----------------
+if [[ -f "$UNIT_FILE" ]]; then
+    if [[ "$GIVEN" != *" data "* ]]; then
+        # ExecStart=<python> -m executor --data <folder> run   (folder quoted by service_linux._q if needed)
+        unit_data="$(sed -n 's/^ExecStart=.* --data \(.*\) run$/\1/p' "$UNIT_FILE" | head -n 1)"
+        if [[ "$unit_data" == \"*\" ]]; then
+            unit_data="${unit_data:1:${#unit_data}-2}"; unit_data="${unit_data//\\\"/\"}"; unit_data="${unit_data//\\\\/\\}"
+        fi
+        [[ -n "$unit_data" ]] && DATA_DIR="$unit_data"
+    fi
+    if [[ "$GIVEN" != *" user "* ]]; then
+        unit_user="$(sed -n 's/^User=//p' "$UNIT_FILE" | head -n 1)"
+        [[ -n "$unit_user" ]] && SERVICE_USER="$unit_user"
+    fi
+    # the marker exists only if 'service install --firewall' opened a port: installed with --no-firewall
+    # (or without an active firewall) -> do not open one on an update either
+    if [[ "$GIVEN" != *" firewall "* && ! -f "$DATA_DIR/$FIREWALL_MARK" ]]; then FIREWALL=0; fi
+    echo "existing installation: data folder $DATA_DIR, user $SERVICE_USER, firewall $( ((FIREWALL)) && echo on || echo off)"
+fi
+
+# ---- uninstall ----------------------------------------------------------------------------------------------------
+if ((UNINSTALL)); then
+    step "Removing the service"
+    removed=0
+    if [[ -x "$PROGRAM_DIR/.venv/bin/python" ]]; then
+        # disables and stops the unit, deletes it and closes the firewall port it opened
+        (cd "$PROGRAM_DIR" && .venv/bin/python -m executor --data "$DATA_DIR" service remove) && removed=1
+    fi
+    if ((!removed)); then                                   # .venv missing or broken: by hand
+        systemctl disable --now "$SERVICE" 2>/dev/null || true
+        rm -f "$UNIT_FILE"
+        systemctl daemon-reload
+        if [[ -f "$DATA_DIR/$FIREWALL_MARK" ]]; then
+            echo "WARNING: close port $(cat "$DATA_DIR/$FIREWALL_MARK")/tcp in ufw / firewalld yourself"
+        fi
+        echo "service '$SERVICE' removed"
+    fi
+    rm -rf "$PROGRAM_DIR/.venv" && echo "removed $PROGRAM_DIR/.venv"
+    # only the account install.sh creates – a user given with --user may be used elsewhere
+    if [[ "$SERVICE_USER" == mailrouter-executor ]] && id "$SERVICE_USER" >/dev/null 2>&1; then
+        userdel "$SERVICE_USER" && echo "removed user '$SERVICE_USER'"
+    fi
+    if ((REMOVE_DATA)); then
+        # safety: only a folder that looks like a data folder of the executor
+        if [[ -d "$DATA_DIR" && ( -f "$DATA_DIR/config.yaml" || -f "$DATA_DIR/access.txt" ) && "$DATA_DIR" != / ]]; then
+            rm -rf -- "$DATA_DIR" && echo "removed the data folder $DATA_DIR"
+        elif [[ -e "$DATA_DIR" ]]; then
+            echo "WARNING: $DATA_DIR does not look like a data folder of the executor – not deleted"
+        fi
+    elif [[ -d "$DATA_DIR" ]]; then
+        echo "kept the data folder $DATA_DIR (config.yaml, client secrets, certificate, jobs) – a new installation"
+        echo "uses it again. To delete it too:  sudo $0 --uninstall --remove-data"
+    fi
+    step "Done"
+    echo "The program folder can now be deleted:  sudo rm -rf $PROGRAM_DIR"
+    echo "In MailRouter delete or deactivate this executor (App-Settings -> Executors)."
+    exit 0
 fi
 
 # ---- Python ------------------------------------------------------------------------------------------------

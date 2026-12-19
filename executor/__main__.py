@@ -185,7 +185,13 @@ def restrict_acl(path: Path, extra_account: str | None = None) -> None:
     import subprocess
     # well-known SIDs instead of names (names are localised): S-1-5-32-544 = Administrators, S-1-5-18 = SYSTEM
     grants = ["/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-18:(OI)(CI)F"]
-    me =subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True).stdout
+    if extra_account is None:                   # default: the account of the installed service (if any)
+        from .service import installed_account
+        extra_account = installed_account()
+    from .service import is_local_system
+    if is_local_system(extra_account):          # LocalSystem = SYSTEM, which is granted anyway
+        extra_account = None
+    me = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True).stdout
     sid = me.strip().split(",")[-1].strip('"') if me.strip() else ""
     if sid.startswith("S-1-5-21-"):             # the (admin) user running this keeps access – not SYSTEM etc.
         grants += ["/grant:r", f"*{sid}:(OI)(CI)F"]

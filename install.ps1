@@ -16,6 +16,8 @@
   Steps: Python environment (.venv) + packages, data folder (config.yaml, access.txt, TLS certificate, restricted
   permissions), service (automatic start, restart after a crash), firewall rule for the port.
   Running it again updates an existing installation: config.yaml, access.txt, the certificate and the jobs are kept.
+  Without options an update keeps the service account (and its password), the data folder, the port and the
+  choice about the firewall rule of the existing installation. Back to LocalSystem: -User LocalSystem.
   Python 3.10+ (recommended: 3.14, 64 bit) must be installed for all users – see README.
 #>
 param(
@@ -23,7 +25,7 @@ param(
     [string[]]$Names = @(),  # extra DNS names / IPs for the certificate (only used when a new one is created)
     [int]$Port = 0,          # 0 = keep the port of config.yaml (443 for a new installation)
     [string]$PythonVersion = "",
-    [string]$User = "",      # empty = LocalSystem
+    [string]$User = "",      # empty = LocalSystem (new installation) / keep the account (update)
     [switch]$NoFirewall,
     [switch]$NoStart,
     [switch]$Uninstall,      # remove the service, the firewall rule and .venv (data folder kept)
@@ -38,6 +40,14 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "Please run this script in a PowerShell started as administrator."
 }
 if ($RemoveData -and -not $Uninstall) { throw "-RemoveData only together with -Uninstall." }
+
+# An existing installation: its data folder is in the service's command line (--data "..."). Use it unless
+# -DataDir is given, so an update or -Uninstall -RemoveData without options acts on the right folder.
+$existing = Get-CimInstance Win32_Service -Filter "Name='MailRouterExecutor'" -ErrorAction SilentlyContinue
+if ($existing -and -not $PSBoundParameters.ContainsKey("DataDir") -and $existing.PathName -match '--data "([^"]+)"') {
+    $DataDir = $Matches[1]
+}
+if ($existing) { Write-Host "Existing installation: account $($existing.StartName), data folder $DataDir" }
 
 # ---------------------------------------------------------------- uninstall
 # Prefer "service remove" of the program itself; fall back to sc.exe when .venv is missing or broken, so a
@@ -131,7 +141,7 @@ if ($pyPath -like "$env:SystemDrive\Users\*") {
 }
 Write-Host "Python $pyVersion ($pyPath)"
 
-# the running service keeps files of .venv open (pip could not replace them); $svc is reused below
+# the running service keeps files of .venv open (pip could not replace them)
 $svc = Get-Service MailRouterExecutor -ErrorAction SilentlyContinue
 if ($svc -and $svc.Status -ne "Stopped") {
     Write-Host "Stopping the service ..."
@@ -156,6 +166,15 @@ if (-not (Test-Path .venv)) {
 & $venvPy -m pip install --disable-pip-version-check -q --upgrade -r requirements.txt
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
+# installed with -NoFirewall before (no rule now): do not open the port on an update either
+if ($existing -and -not $NoFirewall) {
+    & netsh advfirewall firewall show rule "name=MailRouter Executor (HTTPS)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        $NoFirewall = [switch]$true
+        Write-Host "No firewall rule in the existing installation - none is created (open the port yourself if needed)."
+    }
+}
+
 # ------------------------------------------------------------ data folder
 # init keeps existing files (config.yaml, access.txt, certificate); it only creates what is missing, sets the
 # port if -Port was given and restricts the folder's permissions.
@@ -165,14 +184,11 @@ if ($Port -gt 0) { $nameArgs += @("--port", $Port) }
 if ($LASTEXITCODE -ne 0) { throw "init failed" }
 
 # ---------------------------------------------------------------- service
+# On an update "service install" changes the existing registration (Python path, command line); without --user
+# it keeps the account and its password.
 $svcArgs = @("--data", $DataDir, "service", "install")
 if ($User) { $svcArgs += @("--user", $User) }
 if (-not $NoFirewall) { $svcArgs += "--firewall" }
-# re-register on updates, so the service picks up a changed Python path, account or command line
-if ($svc) {
-    Write-Host "Service already installed - installing it again ..."
-    & $venvPy -m executor --data $DataDir service remove | Out-Null
-}
 & $venvPy -m executor @svcArgs
 if ($LASTEXITCODE -ne 0) { throw "service install failed" }
 
