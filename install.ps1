@@ -9,6 +9,8 @@
       .\install.ps1 -Port 8443                        # other HTTPS port (default 443, e.g. when IIS uses 443)
       .\install.ps1 -PythonVersion 3.14               # use exactly this Python (default: newest installed)
       .\install.ps1 -User "NT SERVICE\MailRouterExecutor"   # run under a virtual service account
+      .\install.ps1 -Uninstall                        # remove the service, its firewall rule and .venv
+      .\install.ps1 -Uninstall -RemoveData            # ... and the data folder (config, secrets, certificate, jobs)
   Steps: Python environment (.venv) + packages, data folder (config.yaml, access.txt, TLS certificate, restricted
   permissions), service (automatic start, restart after a crash), firewall rule for the port.
   Running it again updates an existing installation: config.yaml, access.txt, the certificate and the jobs are kept.
@@ -21,7 +23,9 @@ param(
     [string]$PythonVersion = "",
     [string]$User = "",
     [switch]$NoFirewall,
-    [switch]$NoStart
+    [switch]$NoStart,
+    [switch]$Uninstall,      # remove the service, the firewall rule and .venv (data folder kept)
+    [switch]$RemoveData      # with -Uninstall: delete the data folder too
 )
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
@@ -30,6 +34,65 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "Please run this script in a PowerShell started as administrator."
 }
+if ($RemoveData -and -not $Uninstall) { throw "-RemoveData only together with -Uninstall." }
+
+# ---------------------------------------------------------------- uninstall
+if ($Uninstall) {
+    $serviceName = "MailRouterExecutor"
+    $firewallRule = "MailRouter Executor (HTTPS)"
+    $venvPy = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+    $svc = Get-Service $serviceName -ErrorAction SilentlyContinue
+    if ($svc) {
+        Write-Host "Removing the service $serviceName ..."
+        $removed = $false
+        if (Test-Path $venvPy) {
+            & $venvPy -m executor --data $DataDir service remove       # stops it, removes it and the firewall rule
+            $removed = ($LASTEXITCODE -eq 0)
+        }
+        if (-not $removed) {                                            # .venv missing or broken: by hand
+            if ($svc.Status -ne "Stopped") { Stop-Service $serviceName -Force -ErrorAction SilentlyContinue }
+            & sc.exe delete $serviceName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Removing the service failed (sc.exe delete: exit code $LASTEXITCODE)." }
+            Write-Host "service '$serviceName' removed"
+        }
+        # the service process keeps files of .venv open until it has ended
+        for ($i = 0; $i -lt 30 -and (Get-Service $serviceName -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+        if (Get-Service $serviceName -ErrorAction SilentlyContinue) {
+            Write-Warning "The service is marked for deletion but still exists - it disappears after a restart of Windows (or when the Services window is closed)."
+        }
+    } else {
+        Write-Host "Service $serviceName is not installed."
+    }
+    & netsh advfirewall firewall delete rule "name=$firewallRule" | Out-Null     # nothing to do if it is gone
+
+    if (Test-Path (Join-Path $PSScriptRoot ".venv")) {
+        Write-Host "Removing the Python environment (.venv) ..."
+        try {
+            Remove-Item -Recurse -Force (Join-Path $PSScriptRoot ".venv")
+        } catch {
+            Write-Warning "Could not remove .venv completely (files still in use?): $($_.Exception.Message)"
+        }
+    }
+
+    if ($RemoveData) {
+        if (Test-Path $DataDir) {
+            Write-Host "Removing the data folder $DataDir (config.yaml, client secrets, certificate, jobs, log) ..."
+            Remove-Item -Recurse -Force $DataDir
+        } else {
+            Write-Host "Data folder $DataDir does not exist."
+        }
+    } elseif (Test-Path $DataDir) {
+        Write-Host ""
+        Write-Host "Kept the data folder $DataDir (config.yaml, client secrets, certificate, jobs)."
+        Write-Host "A new installation uses it again. To delete it too:  .\install.ps1 -Uninstall -RemoveData"
+    }
+    Write-Host ""
+    Write-Host "MailRouter Executor is uninstalled. The program folder itself can now be deleted:"
+    Write-Host "  cd \; Remove-Item -Recurse -Force `"$PSScriptRoot`""
+    Write-Host "In MailRouter delete or deactivate this executor (App-Settings -> Executors)."
+    return
+}
+
 if ($PSScriptRoot -like "$env:SystemDrive\Users\*") {
     Write-Warning ("The program folder is inside a user profile. The service runs this code as " +
                    "$(if ($User) { $User } else { 'LocalSystem' }) - anyone who can change these files can run " +

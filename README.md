@@ -117,6 +117,8 @@ Options:
 | `-User "NT SERVICE\MailRouterExecutor"` | run the service under a virtual account instead of LocalSystem – then give this account the rights your commands need (folders, shares, programs) |
 | `-DataDir D:\Executor` | another data folder |
 | `-NoFirewall` / `-NoStart` | no firewall rule / do not start the service yet |
+| `-Uninstall` | remove the service, its firewall rule and `.venv` – see [Uninstall](#updates-python-certificate-uninstall) |
+| `-Uninstall -RemoveData` | … and delete the data folder (`config.yaml`, client secrets, certificate, jobs, log) |
 
 After the installation the executor is running but nobody may use it yet: no MailRouter instance is authorised and
 `access.txt` only allows `127.0.0.1`. That is the next section.
@@ -628,13 +630,19 @@ fingerprint), start the service and enter the new fingerprint in every MailRoute
 (*Edit* → fingerprint, or *Read from server*). Do **not** use `init --force` for this – it also replaces
 `config.yaml`.
 
-**Uninstall:**
+**Uninstall** – in a PowerShell as administrator, in the program folder:
 
 ```powershell
-.\.venv\Scripts\python.exe -m executor service remove      # service and firewall rule
+cd "C:\Program Files\MailRouterExecutor"
+.\install.ps1 -Uninstall                 # stops and removes the service, the firewall rule and .venv
+.\install.ps1 -Uninstall -RemoveData     # ... and deletes C:\ProgramData\MailRouterExecutor as well
 ```
 
-Then delete `C:\Program Files\MailRouterExecutor` and – with clients, secrets and jobs – `C:\ProgramData\MailRouterExecutor`.
+Without `-RemoveData` the data folder stays (clients, secrets, certificate, jobs) – a new installation uses it again,
+MailRouter then needs no new fingerprint. Afterwards delete the program folder
+(`cd \; Remove-Item -Recurse -Force "C:\Program Files\MailRouterExecutor"`) and the executor in MailRouter
+(*App-Settings → Executors*). Without the script: `.\.venv\Scripts\python.exe -m executor service remove` removes the
+service and the firewall rule.
 
 **On Linux:**
 
