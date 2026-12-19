@@ -23,7 +23,8 @@ MailRouter (Docker)                                   Windows or Linux machine
 **Contents:** [Requirements](#requirements) · [Installation (Windows)](#installation-windows) ·
 [Installation (Linux)](#installation-linux) ·
 [Configuration](#configuration) · [Adding an executor to MailRouter](#adding-an-executor-to-mailrouter--step-by-step) ·
-[Changing things later](#changing-things-later) · [Updates](#updates-python-certificate-uninstall) ·
+[Changing things later](#changing-things-later) · [Monitoring with PRTG](#monitoring-with-prtg) ·
+[Updates](#updates-python-certificate-uninstall) ·
 [Troubleshooting](#troubleshooting) · [Security](#security) · [Command line](#command-line)
 
 ## Requirements
@@ -537,10 +538,76 @@ One executor can serve several MailRouter instances (one client each); one MailR
 | new secret for a client | delete its block, `add-client` with the same name again | yes | *Edit* → enter the new secret |
 | allowed addresses | edit `access.txt` | no | – |
 | port | `set-port N` | yes | change the URL (`https://host:N`) |
+| monitoring with PRTG on / new token / off | `monitoring --new-token` / `--off` | yes | – (URL in the PRTG sensor) |
 | service account | `.\install.ps1 -User "…"` again | (done by the script) | – |
 | longer-running command | `timeout:` of the command | yes | raise the executor's *timeout* there too |
 
 `python -m executor service restart` restarts the service; `service status` shows whether it runs.
+
+## Monitoring with PRTG
+
+The executor delivers its state in the PRTG JSON format – the same as MailRouter (*Settings → Monitoring → PRTG
+fetches the data*). PRTG fetches it with the sensor **HTTP Data Advanced**.
+
+1. Switch it on – this creates a token in `config.yaml` and prints the URL:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m executor monitoring --new-token        # Linux: sudo .venv/bin/python -m executor …
+   ```
+
+   ```
+   https://fileserver.example.com/api/prtg?token=…
+   ```
+
+2. Add the address of the **PRTG probe** to `access.txt` (it is checked before everything else, like for MailRouter)
+   and restart the service.
+3. In PRTG add a sensor **HTTP Data Advanced** to the device with this URL (`&format=xml` for XML; the token can also
+   be sent as header `X-Executor-Token`). The certificate is self-signed: the token is only safe over HTTPS, so keep
+   the `https://`. Interval: 60 s or more.
+
+`python -m executor monitoring` shows whether it is on, the URL and what the sensor would show right now;
+`--new-token` replaces the token (enter the new URL in PRTG), `--off` switches it off (then `/api/prtg` answers 403).
+Wrong tokens count like wrong signatures: after 10 within 10 minutes the address is blocked for 15 minutes.
+
+**Channels:**
+
+| Channel | Meaning | Limit (sensor colour) |
+|---|---|---|
+| Health | 0 = OK, 1 = warning, 2 = error – the sensor message names the reason | warning > 0, error > 1 |
+| Uptime | seconds since the service started | |
+| Jobs 24h · Jobs OK 24h | commands run in the last 24 hours, of them with exit code 0 | |
+| Jobs failed / timed out / not started 24h | exit code ≠ 0 · killed after `timeout:` · program could not be started | warning > 0 |
+| Jobs running · Max parallel jobs | running now (incl. `wait: false` jobs) · `max_parallel_jobs` | |
+| Average job duration 24h · Longest job 24h · Last job age | seconds | |
+| Requests with wrong signature 24h | wrong secret / client id / clock, or wrong monitoring token | warning > 0 |
+| Commands refused 24h | unknown command, command not allowed for the client, inline not allowed | warning > 0 |
+| Connections refused by access list 24h | addresses not in `access.txt` (scanners, a forgotten MailRouter) | |
+| Addresses blocked | blocked now after repeated failed authentications | warning > 0 |
+| Errors logged 24h · Warnings logged 24h | lines in `executor.log` | errors: warning > 0 |
+| Clients · Commands | configured | no client: warning |
+| Access list active | 1 = `access.txt` is on | 0: warning |
+| Certificate days left | until the TLS certificate expires | warning below `warn_cert_days` (30), error at 0 |
+| Free disk space | MB free on the disk of the data folder | warning below `warn_free_disk_mb` (1024), error below 100 |
+| Job folder size | MB in `jobs` (kept `keep_jobs_days`) | |
+
+The sensor message says what is wrong, e.g.
+`Warning: 2 job(s) not OK in 24 h (1 failed, 1 timed out: 1× invoice-import, 1× ticket-import)`.
+Job figures come from the job folders, so they are right after a restart too; refused requests and logged lines are
+counted by the running service since its start. A failed job keeps the sensor yellow for 24 hours – acknowledge it in
+PRTG or change the channel limits there (PRTG takes the limits over when it creates a channel, later changes only in
+PRTG). If the service is stopped, PRTG cannot connect and shows the sensor as down by itself.
+
+The thresholds in `config.yaml`:
+
+```yaml
+monitoring:
+  token: "…"                 # python -m executor monitoring --new-token   (empty = off)
+  warn_free_disk_mb: 1024
+  warn_cert_days: 30
+```
+
+For other tools there is `/api/health?token=…`: plain JSON with `status` (`ok` / `warning` / `error`), `problems`,
+`warnings` and all figures, HTTP 503 on error (e.g. Uptime Kuma).
 
 ## Updates, Python, certificate, uninstall
 
@@ -631,6 +698,7 @@ All of the following must pass for a command to run:
 | **Replay protection** | Timestamp must be within ±5 minutes, every nonce is accepted once. |
 | **Signed answers** | The result is signed with the same secret and bound to the request – MailRouter knows it really comes from the executor. |
 | **Brute-force block** | 10 failed authentications within 10 minutes block the address for 15 minutes. |
+| **Monitoring is read-only** | `/api/prtg` and `/api/health` (GET, off by default) only report figures – no mail text, no command lines – and need the monitoring token; a wrong token counts as failed authentication. The token is never written to the log. |
 | **Command allow list** | MailRouter only sends a *command name*; the command line is defined here. Per client you can restrict the allowed commands. Own command lines (`inline`) only with `allow_inline: true` for that client. |
 | **No shell** | Programs are started with an argument list, never through `cmd.exe`, so text from a mail (`{subject}` …) cannot inject commands. Batch files only get paths, not mail text – such a config is refused. |
 | **Protected folders** | The data folder (secrets, TLS key) is restricted to Administrators, SYSTEM and the service account; the program folder belongs in `C:\Program Files` (only administrators can change it). |
@@ -646,6 +714,7 @@ python -m executor add-client NAME [--commands a,b]  # authorise a MailRouter in
 python -m executor check                             # validate config.yaml, show commands, clients, fingerprint, access list
 python -m executor fingerprint                       # SHA-256 fingerprint of the certificate
 python -m executor set-port N                        # change the HTTPS port (config.yaml + firewall rule)
+python -m executor monitoring [--new-token|--off]    # monitoring for PRTG: token, URL, current figures
 python -m executor run                               # in the foreground for tests (Ctrl+C stops) – stop the service first
 python -m executor test --url https://host --client NAME --secret … --fingerprint … [--command NAME --param k=v]
 python -m executor service install|remove|start|stop|restart|status
@@ -662,6 +731,8 @@ there (`--user`, `--firewall` for ufw / firewalld).
 `X-MRX-Nonce`, `X-MRX-Signature: v1=<hex>` with
 `HMAC-SHA256(secret, "MRX1\n{client}\n{ts}\n{nonce}\nPOST\n{path}\n{sha256(body)}")`. Answer signature:
 `HMAC-SHA256(secret, "MRX1-RESPONSE\n{nonce}\n{status}\n{sha256(body)}")`. Details in `executor/security.py`.
+Monitoring: `GET /api/prtg?token=…[&format=xml]` and `GET /api/health?token=…` (see
+[Monitoring with PRTG](#monitoring-with-prtg), `executor/monitoring.py`).
 
 ## Tests
 

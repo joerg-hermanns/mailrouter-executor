@@ -4,6 +4,7 @@
   python -m executor set-port N                     change the HTTPS port (config.yaml + firewall rule)
   python -m executor add-client NAME [--commands a,b]   authorise a MailRouter instance (prints its config block)
   python -m executor check                          validate the configuration
+  python -m executor monitoring [--new-token|--off] monitoring for PRTG: token, URL and the current figures
   python -m executor fingerprint                    SHA-256 fingerprint of the TLS certificate
   python -m executor run                            run in the foreground (Ctrl+C stops)
   python -m executor test --url … --client … --secret … --fingerprint … [--command NAME]
@@ -50,6 +51,7 @@ logging:
   max_size_mb: 5             # start a new file at this size (0 = never rotate)
   keep: 5                    # old files kept (executor.log.1 … .5), older ones are deleted
 
+{monitoring}
 # Authorised MailRouter instances – add one with:  python -m executor add-client NAME
 clients: {}
 
@@ -97,10 +99,11 @@ COMMANDS_LINUX = """\
 
 
 def config_template() -> str:
+    base = CONFIG_BASE.replace("{monitoring}", config_mod.MONITORING_BLOCK)
     if os.name == "nt":
-        return CONFIG_BASE.replace("{restart}", "python -m executor service restart   (or: Restart-Service "
+        return base.replace("{restart}", "python -m executor service restart   (or: Restart-Service "
                                    "MailRouterExecutor)").replace("{commands}", COMMANDS_WINDOWS)
-    return CONFIG_BASE.replace("{restart}", "sudo systemctl restart mailrouter-executor").replace(
+    return base.replace("{restart}", "sudo systemctl restart mailrouter-executor").replace(
         "{commands}", COMMANDS_LINUX)
 
 
@@ -277,8 +280,44 @@ def cmd_check(data: Path) -> int:
     from .access import AccessList
     a = AccessList(cfg.access_file, background=False)
     print(f"access.txt: {'on' if a.active else 'OFF – every address may connect'}, {len(a.entries)} entries")
+    print(f"monitoring (PRTG): {'on' if cfg.monitoring.token else 'off'}")
     for p in a.problems:
         print(f"  ! {p}")
+    return 0
+
+
+def monitoring_url(cfg: config_mod.Config, token: str) -> str:
+    port = "" if cfg.port == 443 else f":{cfg.port}"
+    return f"https://{socket.getfqdn()}{port}/api/prtg?token={token}"
+
+
+def cmd_monitoring(data: Path, new_token: bool, off: bool) -> int:
+    from . import monitoring as mon
+    if new_token or off:
+        token = mon.new_token() if new_token else ""
+        config_mod.set_monitoring_token(data, token)
+        print("New monitoring token written to config.yaml." if token else
+              "Monitoring switched off (token removed from config.yaml) – /api/prtg and /api/health answer 403.")
+        state = service_module().state()
+        if state == "running":
+            print("Restart the service to apply it:  python -m executor service restart")
+    cfg = config_mod.load(data)
+    token = cfg.monitoring.token
+    if token:
+        print("\nPRTG: sensor \"HTTP Data Advanced\", URL (keep it private – the token is in it):")
+        print(f"  {monitoring_url(cfg, token)}")
+        print("  XML instead of JSON: add &format=xml · plain JSON for other tools: /api/health?token=…")
+        print(f"Add the address of the PRTG probe to {cfg.access_file}.")
+    elif not off:
+        print("Monitoring is off. Switch it on with:  python -m executor monitoring --new-token")
+    # what the service would answer now (figures from the job folders; the live counters only in the service)
+    m = mon.Monitor(cfg).collect(use_cache=False)
+    print(f"\nNow: {m.text}")
+    print(f"  jobs 24 h: {m.jobs_24h} (OK {m.jobs_ok}, failed {m.jobs_failed}, timeout {m.jobs_timeout}, "
+          f"not started {m.jobs_not_started}), average {m.avg_seconds:.1f}s, longest {m.max_seconds:.1f}s")
+    print(f"  certificate: {m.cert_days_left} day(s) left · free disk: {m.disk_free_mb:.0f} MB · "
+          f"job folder: {m.jobs_folder_mb:.1f} MB")
+    print("  (refused requests, logged errors and running jobs are counted by the running service)")
     return 0
 
 
@@ -330,6 +369,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("name")
     p.add_argument("--commands", default="*", help="comma separated command names (default: all)")
     sub.add_parser("check")
+    p = sub.add_parser("monitoring", help="monitoring for PRTG: token, URL and the current figures")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--new-token", action="store_true", help="create a (new) token – switches monitoring on")
+    g.add_argument("--off", action="store_true", help="remove the token – switches monitoring off")
     sub.add_parser("fingerprint")
     sub.add_parser("run")
     p = sub.add_parser("test")
@@ -352,13 +395,15 @@ def main(argv: list[str] | None = None) -> int:
     data = (args.data or default_data_dir()).resolve()
 
     try:
-        if args.cmd in ("init", "set-port", "add-client", "check"):
+        if args.cmd in ("init", "set-port", "add-client", "check", "monitoring"):
             if args.cmd == "init":
                 rc = cmd_init(data, args.name, args.force, args.port)
             elif args.cmd == "set-port":
                 rc = cmd_set_port(data, args.port)
             elif args.cmd == "check":
                 rc = cmd_check(data)
+            elif args.cmd == "monitoring":
+                rc = cmd_monitoring(data, args.new_token, args.off)
             else:
                 rc = cmd_add_client(data, args.name, args.commands)
             # run with sudo: files written by root (also scripts an admin added) back to the service account

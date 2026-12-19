@@ -69,6 +69,13 @@ class Client:
 
 
 @dataclass
+class Monitoring:
+    token: str = ""                  # empty = /api/prtg and /api/health switched off
+    warn_free_disk_mb: int = 1024    # warning when the disk of the data folder has less free space
+    warn_cert_days: int = 30         # warning this many days before the TLS certificate expires
+
+
+@dataclass
 class Config:
     data_dir: Path
     listen: str = "0.0.0.0"
@@ -86,6 +93,7 @@ class Config:
     log_keep: int = 5                      # old versions kept: executor.log.1 … executor.log.N
     clients: dict[str, Client] = field(default_factory=dict)
     commands: dict[str, Command] = field(default_factory=dict)
+    monitoring: Monitoring = field(default_factory=Monitoring)
 
     @property
     def access_file(self) -> Path:
@@ -208,6 +216,20 @@ def load(data_dir: Path) -> Config:
     if not 1 <= cfg.log_keep <= 1000:
         raise ConfigError("logging: keep must be 1 … 1000 (number of old log files)")
     cfg.log_max_bytes = int(size_mb * 1024 * 1024)
+    mon = raw.get("monitoring") or {}
+    if not isinstance(mon, dict):
+        raise ConfigError("monitoring: must be a mapping (token: …)")
+    try:
+        cfg.monitoring = Monitoring(token=str(mon.get("token") or "").strip(),
+                                    warn_free_disk_mb=int(mon.get("warn_free_disk_mb", 1024)),
+                                    warn_cert_days=int(mon.get("warn_cert_days", 30)))
+    except (TypeError, ValueError):
+        raise ConfigError("monitoring: warn_free_disk_mb and warn_cert_days must be numbers") from None
+    if cfg.monitoring.token and len(cfg.monitoring.token) < 16:
+        raise ConfigError("monitoring: token shorter than 16 characters "
+                          "(create one with: python -m executor monitoring --new-token)")
+    if not 0 <= cfg.monitoring.warn_free_disk_mb <= 10_000_000 or not 0 <= cfg.monitoring.warn_cert_days <= 3650:
+        raise ConfigError("monitoring: warn_free_disk_mb must be 0 … 10000000, warn_cert_days 0 … 3650")
     for cid, c in (raw.get("clients") or {}).items():
         cid = str(cid)
         if not _CLIENT.match(cid):
@@ -249,6 +271,39 @@ def append_client(data_dir: Path, client_id: str, secret: str, commands: list[st
     path.write_text(new, encoding="utf-8")
     try:
         load(data_dir)          # still valid? otherwise put the old file back
+    except ConfigError:
+        path.write_text(text, encoding="utf-8")
+        raise
+
+
+MONITORING_BLOCK = """\
+# Monitoring with PRTG (sensor "HTTP Data Advanced"):  GET https://<this machine>/api/prtg?token=…
+# Create / change the token with:  python -m executor monitoring --new-token   (empty = switched off)
+monitoring:
+  token: ""
+  warn_free_disk_mb: 1024    # warning when the disk of the data folder has less free space
+  warn_cert_days: 30         # warning this many days before the TLS certificate expires
+"""
+
+
+def set_monitoring_token(data_dir: Path, token: str) -> None:
+    """Sets "token:" under "monitoring:" in config.yaml as text (comments are kept); adds the block if missing."""
+    path = Path(data_dir) / "config.yaml"
+    text = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+    line = f'  token: "{token}"'
+    padded = text if text.endswith("\n") else text + "\n"
+    block = re.search(r"^monitoring:[ \t]*(\{\}|null|~)?[ \t]*(#.*)?\n((?:[ \t]+.*\n|[ \t]*\n)*)", padded, re.M)
+    if not block:
+        new = padded.rstrip("\n") + "\n\n" + MONITORING_BLOCK.replace('  token: ""', line)
+    else:
+        body, n = re.subn(r"^[ \t]+token:[^#\n]*", line, block.group(3), count=1, flags=re.M)
+        if not n:
+            body = line + "\n" + body
+        new = padded[:block.start()] + "monitoring:\n" + body + padded[block.end():]
+    path.write_text(new, encoding="utf-8")
+    try:
+        if load(data_dir).monitoring.token != token:
+            raise ConfigError("monitoring token could not be changed")
     except ConfigError:
         path.write_text(text, encoding="utf-8")
         raise

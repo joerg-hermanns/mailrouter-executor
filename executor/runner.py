@@ -130,6 +130,12 @@ class Runner:
         self.keep_days = keep_days
         self.slots = threading.BoundedSemaphore(max_parallel)
         self._last_cleanup = 0.0
+        self._running = 0                      # jobs started and not finished (also those waiting for a slot)
+        self._running_lock = threading.Lock()
+
+    @property
+    def running(self) -> int:
+        return self._running
 
     # ------------------------------------------------------------- prepare
     def prepare(self, client: str, cmd: Command, payload: dict) -> tuple[str, Path, list[str], dict]:
@@ -193,6 +199,15 @@ class Runner:
 
     # ----------------------------------------------------------------- run
     def _execute(self, job_id: str, job_dir: Path, cmd: Command, argv: list[str], env: dict) -> JobResult:
+        with self._running_lock:
+            self._running += 1
+        try:
+            return self._execute_counted(job_id, job_dir, cmd, argv, env)
+        finally:
+            with self._running_lock:
+                self._running -= 1
+
+    def _execute_counted(self, job_id: str, job_dir: Path, cmd: Command, argv: list[str], env: dict) -> JobResult:
         start = time.monotonic()
         out, err = job_dir / "stdout.txt", job_dir / "stderr.txt"
         result: JobResult
